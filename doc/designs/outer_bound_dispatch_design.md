@@ -210,8 +210,31 @@ again:
   carry over.
 
 So persistence buys the incumbent and the LP warm start, not the cuts. Section
-4 asks whether we can carry cuts ourselves. To check on a real instance (sslp
-or uc) and with CPLEX and Xpress.
+4 asks whether we can carry cuts ourselves.
+
+**sslp_15_45_10** (2026-12-10). A serial PH run (rho 10, 30 iterations) gave
+each scenario's W sequence. Each scenario's Lagrangian subproblem (705
+variables, 690 binary, 60 rows) was then re-solved at each of the 30 W
+changes, three ways, with Gurobi 12.0.2, `Threads=1`, `MIPGap=1e-4`:
+
+| method | Gurobi work, 300 re-solves | solve time (s) | nodes | simplex iterations |
+|---|---|---|---|---|
+| warm: one live model, objective updated | 39.9 | 40.2 | 111,820 | 1,498,370 |
+| cold: read from MPS for every W | 44.2 | 44.1 | 123,038 | 1,638,940 |
+| cold + previous solution as MIP start | 39.9 | 40.1 | 111,820 | 1,498,370 |
+
+- Warm and cold-plus-start have the same node and simplex counts, exactly.
+  On this instance everything a live model gains is the MIP start; the LP
+  warm start makes no visible difference (the root LP has 60 rows).
+- The gain is about 10% in total and uneven per re-solve: median ratio to
+  cold 0.94, quartiles 0.77 and 1.09; faster in 60% of re-solves.
+- Reading a model from MPS took 0.4 ms, against about 0.13 s per solve.
+- All three methods agreed on the objective to 6e-9 relative.
+
+For section 3.2 this means: on sslp, evicting a model and reloading it with
+its saved incumbent loses nothing measurable, so the choice of held set
+would not matter. One small instance with fast solves; to repeat on uc,
+where the root LP is larger, and with CPLEX and Xpress.
 
 ## 4. Question 2: root-node cuts under a new W
 
@@ -333,8 +356,8 @@ Open:
 
 ## 8. Things to measure before committing to details
 
-- Gurobi warm-start behavior (3.6) on sslp and uc, and the same for CPLEX and
-  Xpress.
+- Gurobi warm-start behavior (3.6) on uc (sslp done), and the same for CPLEX
+  and Xpress.
 - Cost of reloading a model from MPS versus solving it, and how much of a
   warm start survives a reload with the saved incumbent and basis. These
   choose the held set (3.2).
