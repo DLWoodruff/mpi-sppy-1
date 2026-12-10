@@ -1,0 +1,295 @@
+# Outer-bound dispatch: a subproblem dispatcher for the Lagrangian bound
+
+Status: draft, high-level issues first. Branch `outer-bound-dispatch-design`
+(DLWoodruff/mpi-sppy-1, off Pyomo/mpi-sppy `main` at aae36546).
+
+Scope for now: the Lagrangian outer bound, with MIP subproblems. Other outer
+bounders, and the stochastic (sampled) bounds of section 6, come later.
+
+## 1. Goal
+
+A Lagrangian spoke today solves every one of its scenarios, at one W, on every
+pass, and each rank must hold all of its scenarios as live Pyomo models with
+live solver instances. The number of ranks given to the spoke therefore sets
+both its memory and its concurrency. We want a spoke where:
+
+- a rank can own more subproblems than it can solve at once (and, possibly,
+  more than it can hold in memory at once);
+- a parameter sets the number of simultaneous solves on a rank;
+- all ranks solve for the same W, and keep dispatching until every subproblem
+  has a bound at that W, then report one bound;
+- hub iterations that arrive while a pass is running are skipped (they get no
+  bound of their own; see section 5 for a cheap bound for them).
+
+The dispatch would be written in C++, borrowing the solver layer from
+`mpisppy/aphfw_cpp`, but much simpler than the FW-APH group controller: no
+Frank-Wolfe, no asynchronous MPI inside the C++.
+
+## 2. What is in place now
+
+### 2.1 Stopping a subproblem solve on time *and* gap
+
+**Yes, but only on hubs.** `--timed-mipgap "gap1:time1 gap2:time2 ..."`
+installs `mpisppy/extensions/timed_mipgap.py`: after `time_k` seconds, the
+solve stops if its relative gap is below `gap_k`. It is attached by
+`cfg_vanilla.add_timed_mipgap`, which is called from `ph_hub`, `cg_hub`,
+`dualcg_hub` and `subgradient_hub` only. `lagrangian_spoke` does not call it.
+
+- It needs a persistent solver (cplex, gurobi or xpress persistent); the
+  callback setters are in `mpisppy/utils/callbacks/termination/`.
+- The callback is Python, run on every solver callback invocation.
+- The extension's `pre_solve` is called from `SPOpt.solve_one`, which the
+  Lagrangian spoke also uses, so attaching the extension to the spoke dict
+  looks mechanically possible. Not tried.
+
+What the Lagrangian spoke does have: per-spoke solver options
+(`--lagrangian-iter0-mipgap`, `--lagrangian-iterk-mipgap`,
+`--lagrangian-solver-options`, so e.g. a `TimeLimit`). For an *outer* bound a
+time limit is always safe: the spoke reports the solver's best bound
+(`outer_bound_only=True`), and a best bound from a stopped MIP is valid, just
+weaker. The timed gap rule is about not wasting time, not about validity.
+
+### 2.2 Does the spoke use one coherent W across a pass?
+
+**Yes.** Two mechanisms:
+
+1. The W read is coherent across ranks. `Field.DUALS` is in
+   `_STRICT_COHERENCE_FIELDS` (`spcommunicator.py`): a read assembled from
+   several hub ranks is rejected unless every source is at the same
+   `write_id`, and `_write_ids_agree` then requires every spoke rank to have
+   accepted the same `write_id` (two Allreduces on the cylinder communicator).
+   This covers unequal rank counts (`--lagrangian-rank-ratio`, see
+   `doc/src/flexible_ranks.rst`), where a spoke rank owns more scenarios than a
+   hub rank and assembles its W from several hub ranks.
+2. The W is held for the whole pass. `LagrangianOuterBound.main` calls
+   `update_Ws()` only between passes; `_set_weights_and_solve` copies the
+   received W into the scenarios and then `solve_loop` solves all of them, so
+   hub iterations completed during the pass are not seen until the next read.
+   A pass can therefore span many hub iterations, and the bound sent is for one
+   hub iteration's W.
+
+The exception is an APH hub (`publishes_asynchronous_duals`): the spoke takes
+each rank's latest piece and projects the assembled W onto
+$\sum_s p_s W_s = 0$ before solving (`project_W_to_zero_sum`).
+
+### 2.3 Other pieces that help
+
+- `--lagrangian-rank-ratio`: fewer, more heavily loaded spoke ranks.
+- `outer_bound_only`: the spoke does not load solutions.
+- `receive_nonant_bounds()` before every pass: bounds tightened elsewhere make
+  the relaxation tighter (and feed the box terms of section 5).
+- `subgradient_while_waiting`: the spoke takes its own subgradient step when no
+  new W has arrived.
+- Proper bundles: fewer, larger subproblems with a tighter Lagrangian bound.
+- `certified_outer_bound` (PR #838): its box underestimator is the same
+  arithmetic as the bound transfer in section 5.
+- `mpisppy/extensions/scenario_lp_mps_files.py` (`write_scenario_files`):
+  writes each scenario as MPS plus a nonant JSON file; FW-APH's C++ reads
+  these. The dispatcher would read the same files.
+
+## 3. The dispatcher
+
+### 3.1 Unit of work: a pass
+
+A *pass* is one W (one accepted hub `write_id`) and every scenario the
+cylinder owns. A pass ends when each scenario has a bound at that W (a
+solver best bound, possibly from a stopped solve). Then one Allreduce of
+$\sum_s p_s \underline{L}_s(W_s)$ over the cylinder gives the bound to send.
+
+At the start of a pass all ranks accept the same W, which the existing
+collective read already guarantees (section 2.2). The pass copies W into
+storage it owns, so a read for the next pass cannot overwrite it.
+
+### 3.2 Within a rank
+
+Two parameters, which the request's "capacity of a rank" could mean either of:
+
+- **K**, simultaneous solves on a rank (worker threads). With solver threads
+  per solve, K times that is the core budget; it has to fit under
+  `--max-solver-threads`.
+- **M**, live models on a rank (memory). K ≤ M ≤ N_r, where N_r is the number
+  of scenarios the rank owns.
+
+If M = N_r every model stays live and gets the solver's warm start (section
+3.5). If M < N_r models are evicted and reloaded from their MPS files; the
+dispatcher can keep a small per-scenario record across eviction (last
+incumbent, for a MIP start; basis status vectors; last bound and the W it was
+for) so a reload is not a cold start.
+
+Order within a pass: longest-expected-first, using each scenario's last solve
+time, so the slow ones do not form the tail.
+
+### 3.3 Across ranks
+
+- **Static ownership (proposed first).** Each rank owns a fixed set of
+  scenarios, as now. Keeps model affinity, so persistence works. The pass ends
+  with the slowest rank.
+- **Dynamic sharing (later).** A shared counter (`MPI_Fetch_and_op` on a
+  window) hands out the next scenario to whichever rank is free. Balances
+  load, but a scenario lands on a rank that may not hold its model, so it
+  loses the warm start unless every rank can hold every model.
+
+### 3.4 Python and C++ split
+
+Proposed: the spoke stays a Python class (communication with the hub,
+`update_Ws`, `send_bound`, the kill signal, the final Allreduce), and calls
+C++ through pybind11 for the pass: `run_pass(W) -> per-scenario bounds`,
+releasing the GIL while the workers run. The C++ does no MPI. This is the
+main simplification relative to `FWAPH/groupController.hpp`, which overlays
+asynchronous MPI on its worker threads.
+
+The kill signal maps onto what is already there: `SolverInterface` has an
+abort flag and `interruptSolve()`, callable from another thread.
+
+What C++ buys over the current Python spoke is (a) several solves at once on a
+rank without the GIL and (b) no Pyomo models on the spoke ranks. Persistence
+alone is not a reason: the Python spoke with `gurobi_persistent` already keeps
+its gurobipy models between passes.
+
+Nonant ordering: the hub's flat W list must be mapped to the nonant order in
+each scenario's JSON file. `mpisppy/opt/aphfw.py` already does this for FW-APH.
+
+### 3.5 Question 1a: does the aphfw_cpp solver layer fit?
+
+Mostly. `SolverInterface` (`solver_interfaces/solver_interface.hpp`) loads a
+scenario from MPS plus nonant JSON, takes W by `attach_W`, has
+`set_WOn(true)` / `set_proxOn(false)`, rebuilds the objective with
+`fullObjectiveRebuild()`, and `solve()` returns `{obj, bnd}` with `bnd` the
+solver's best bound. There are Gurobi, CPLEX, Xpress and HiGHS children. No FW
+code is needed. Changes needed:
+
+1. **A stopped MIP with no incumbent throws, in all four children.** Gurobi
+   accepts `GRB_TIME_LIMIT` only when `SolCount > 0`; HiGHS accepts
+   `kTimeLimit` only with a solution; CPLEX throws when `solve()` returns
+   false; Xpress throws on `XPRS_MIP_NO_SOL_FOUND`. For a bound, the best
+   bound is valid with no incumbent.
+2. **Interrupted solves are discarded.** `GRB_INTERRUPTED` returns `{0, 0}` and
+   the caller is told to discard it. That is right for the kill signal, but a
+   timed-gap stop done with `terminate()` also ends as `GRB_INTERRUPTED`, and
+   its best bound must be kept. The interface has to tell the two apart.
+3. **One GRBEnv per scenario.** Each `GurobiInterface` constructs its own
+   environment. With many models per rank that is memory and, under some
+   license types, a license checkout per environment. Gurobi does not allow
+   concurrent solves of models in one environment, so the natural layout is
+   one environment per worker thread, which ties each scenario to a worker.
+4. **A timed gap rule in C++.** Done as a C++ callback it costs no Python per
+   invocation. Needs a callback in each solver child.
+5. Smaller: `fullObjectiveRebuild()` rebuilds the whole objective for a W-only
+   change (setting the `Obj` attribute of the nonant columns would do), and
+   `solve()` writes `numeric_debug.lp` / `model.ilp` to the working directory.
+
+### 3.6 Question 1b: does Gurobi keep anything between solves?
+
+The model object persists in the interface between passes, and a W change is
+an objective-only change. Checked with gurobipy (same library as the C++ API),
+Gurobi 12.0.2, a 60-binary toy instance, solve, change the objective, solve
+again:
+
+- `Loaded MIP start from previous solve`: the previous incumbent is reused as a
+  MIP start (it stays feasible, since only the objective changed).
+- The root LP re-solves from the previous basis (few simplex iterations).
+- Root cuts are regenerated and the search starts a new tree; no cuts or nodes
+  carry over.
+
+So persistence buys the incumbent and the LP warm start, not the cuts. Section
+4 asks whether we can carry cuts ourselves. To check on a real instance (sslp
+or uc) and with CPLEX and Xpress.
+
+## 4. Question 2: root-node cuts under a new W
+
+Write the subproblem as
+$L_s(W_s) = \min_{x \in X_s} f_s(x) + W_s^\top x_N$, where $x_N$ are the
+nonants and $X_s$ is the scenario's feasible set. W enters only the
+objective.
+
+**Feasibility cuts need no update.** An inequality valid for $X_s$ (or for
+$\mathrm{conv}(X_s)$) is valid for every W, because the feasible set does not
+change. The root LP with those cuts gives a valid lower bound on $L_s(W')$ for
+any $W'$. What changes is how *useful* the cuts are: cuts that were tight near
+$x^*(W)$ may be slack near $x^*(W')$. As W settles they should be reused more.
+
+**Cuts that are not valid under a new W** are those that use the objective:
+
+- objective cutoff and anything derived from an incumbent value;
+- reduced-cost fixing and bound tightening from reduced costs;
+- presolve dual reductions (Gurobi `DualReductions`, the analogous CPLEX and
+  Xpress settings);
+- symmetry reductions computed for the objective at W (W can break or create
+  symmetry among variables).
+
+Valid under any new W: cuts and reductions that use only the constraints, and
+bound tightening from the hub (it shrinks the feasible set).
+
+**Where the cuts would come from** (all to verify):
+
+- From the solver. I do not know of a Gurobi or CPLEX API that returns the root
+  cuts it generated; Xpress has cut-pool routines that may. If a solver can
+  give its root model with cuts, dual reductions have to be off for it to be
+  reusable.
+- Our own separation on the root LP (Gomory from the optimal tableau, covers,
+  MIR). Work, and probably weaker than the solver's.
+- Not carrying cuts at all and relying on section 5's bound transfer.
+
+## 5. Bound transfer between W values
+
+This is what makes skipped hub iterations, and partial passes, cheap to bound.
+
+Let $\underline{L}_s(W)$ be any valid lower bound for scenario $s$ at $W$
+(a MIP best bound, for instance) and let $l \le x_N \le u$ hold on $X_s$.
+For any $W'$ and $x \in X_s$,
+$f_s(x) + W'^\top x_N = f_s(x) + W^\top x_N + (W' - W)^\top x_N$, so
+
+$$
+L_s(W') \ \ge\ \underline{L}_s(W) + \sum_{i \in N}
+\min\{(W'_i - W_i)\,l_i,\ (W'_i - W_i)\,u_i\}.
+$$
+
+It needs finite nonant bounds (binary nonants are fine) and no solve. Its
+quality falls with $\|W' - W\|$ and with the width of the bounds.
+
+A tighter version uses a dual solution $y$ of the root LP (with any cuts of
+section 4) at $W$: with reduced costs $d(W') = c + W' - A^\top y$, the bound is
+$b^\top y + \sum_j \min_{x_j \in [l_j, u_j]} d_j(W') x_j$, and only nonant
+columns change $d$. It equals the root LP value at $W' = W$. This is the box
+underestimator of `certified_outer_bound`. It needs a root LP we solve
+ourselves, since a MIP solve does not return root duals with cuts.
+
+Uses:
+
+- **Skipped hub iterations.** Any hub W can be bounded from the last pass in a
+  few vector operations per scenario.
+- **Mixed passes.** A pass's bound can combine scenarios solved at the new $W'$
+  with scenarios still only solved at an older $W$, each term transferred to
+  $W'$. Every term is a lower bound on $L_s(W'_s)$, so the sum is valid when
+  $\sum_s p_s W'_s = 0$. This allows a bound to be reported before the pass
+  ends, and lets idle workers start the next W on finished scenarios.
+
+## 6. Looking ahead: sampled bounds (MRP)
+
+In the multiple replication procedure (`doc/designs/mrp_generic_design.rst`)
+the lower-bound side is the average over replications of sample-problem
+values. Replications are independent, so each is a natural unit for the same
+dispatcher, with more units than ranks. For MIPs, a replication must report a
+best bound, not an incumbent value. A Lagrangian bound with any W satisfying
+$\sum_s p_s W_s = 0$ over the sample is also below the sample problem's value,
+so it keeps the gap estimator conservative, at the price of a looser
+estimate. (Where W for new sampled scenarios would come from is an open
+question; W = 0 gives the wait-and-see bound.)
+
+## 7. Questions for DLW
+
+1. "Capacity of a rank": cores (K), memory (M), or both?
+2. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
+   drops them), or a separate step before the run?
+3. Static ownership first (3.3)?
+4. Bundles: should the dispatcher's unit be a proper bundle from the start?
+5. Is the bound transfer of section 5 in phase 1, or after the dispatcher works?
+
+## 8. Things to measure before committing to details
+
+- Gurobi warm-start behavior (3.6) on sslp and uc, and the same for CPLEX and
+  Xpress.
+- Cost of reloading a model from MPS versus solving it, to decide whether
+  M < N_r is worth supporting.
+- Quality of the box transfer (section 5) along a real PH run: transferred
+  bound versus a fresh solve, iteration by iteration.
