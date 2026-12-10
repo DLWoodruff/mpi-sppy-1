@@ -308,6 +308,18 @@ Decided:
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
 - The box bound transfer is in phase 1; the LP-dual form is not; section 5.
 - No pipelining in phase 1: a pass is one W; section 5.
+- Bundle files (tried 2026-12-10, farmer with integers, 6 scenarios, 3 per
+  bundle). `write_scenario_files` writes one MPS/JSON set per bundle; the
+  JSON lists the bundle's ROOT nonants, which are the first scenario's
+  copies (`scen0_...` in one bundle, `scen3_...` in the other), in the same
+  order in every bundle, with the bundle's probability (0.5). The MPS solved
+  by gurobipy matched the Pyomo bundle model to round-off at W = 0 and at two
+  random W placed on those nonants. W can therefore be matched by position,
+  not by name. One defect: `generic_cylinders --write-scenario-lp-mps-files-dir`
+  with `--scenarios-per-bundle` fails in `SPBase._verify_nonant_names`,
+  because `write_scenario_lp_mps_files_only` does not forward
+  `turn_off_names_check` (the bundle-pickling path does). The test ran with
+  that option injected.
 - The early bound (reported before a pass ends, by box transfer for the
   subproblems not yet solved at the pass's W) is in phase 1; section 5.
 
@@ -315,11 +327,8 @@ Open:
 
 1. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
    drops them), or a separate step before the run? Kept open on purpose.
-2. Bundles need per-bundle files. `ProperBundler.scenario_creator` returns
-   each bundle as one model (built with `create_EF`), so bundles are what
-   `local_scenarios` holds and `write_scenario_files` should write one file
-   set per bundle as it stands. Not tried.
-3. With M < N_r, does the spoke build every Pyomo model at startup at all?
+
+2. With M < N_r, does the spoke build every Pyomo model at startup at all?
    Tied to question 1.
 
 ## 8. Things to measure before committing to details
