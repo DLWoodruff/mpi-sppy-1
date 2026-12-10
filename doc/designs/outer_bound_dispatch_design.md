@@ -21,6 +21,9 @@ both its memory and its concurrency. We want a spoke where:
 - hub iterations that arrive while a pass is running are skipped (they get no
   bound of their own; see section 5 for a cheap bound for them).
 
+The unit of work is a *subproblem*: a scenario, or a proper bundle when the
+run uses bundles. From section 3 on, "subproblem" means that unit.
+
 The dispatch would be written in C++, borrowing the solver layer from
 `mpisppy/aphfw_cpp`, but much simpler than the FW-APH group controller: no
 Frank-Wolfe, no asynchronous MPI inside the C++.
@@ -91,10 +94,11 @@ $\sum_s p_s W_s = 0$ before solving (`project_W_to_zero_sum`).
 
 ### 3.1 Unit of work: a pass
 
-A *pass* is one W (one accepted hub `write_id`) and every scenario the
-cylinder owns. A pass ends when each scenario has a bound at that W (a
+A *pass* is one W (one accepted hub `write_id`) and every subproblem the
+cylinder owns. A pass ends when each subproblem has a bound at that W (a
 solver best bound, possibly from a stopped solve). Then one Allreduce of
-$\sum_s p_s \underline{L}_s(W_s)$ over the cylinder gives the bound to send.
+$\sum_s p_s \underline{L}_s(W_s)$ over the cylinder, with $s$ running over
+subproblems and $p_s$ their probabilities, gives the bound to send.
 
 At the start of a pass all ranks accept the same W, which the existing
 collective read already guarantees (section 2.2). The pass copies W into
@@ -109,41 +113,42 @@ parameters:
   per solve, K times that is the core budget; it has to fit under
   `--max-solver-threads`.
 - **M**, models held in memory on a rank. K ≤ M ≤ N_r, where N_r is the
-  number of scenarios the rank owns.
+  number of subproblems the rank owns.
 
 M < N_r is a case the design has to handle, not an option. A model that is not
 held is loaded from its MPS file when its turn comes and dropped after. To
 keep a reload from being a cold start, the dispatcher keeps a small record for
-every scenario, held or not: the last incumbent (for a MIP start), the basis
+every subproblem, held or not: the last incumbent (for a MIP start), the basis
 status vectors, and the last bound with the W it was for (for section 5).
 
-Which models to hold. Every pass visits every scenario once, in a cycle, and
-least-recently-used eviction misses on every access of a cyclic pattern. So
-instead: hold a fixed set of M − K scenarios for the whole run, and stream the
-rest through the remaining K slots. The held set should be the scenarios that
+Which models to hold. Every pass visits every subproblem once, in a cycle,
+and least-recently-used eviction misses on every access of a cyclic pattern.
+So instead: hold a fixed set of M − K subproblems for the whole run, and stream
+the rest through the remaining K slots. The held set should be the subproblems
+that
 gain most from staying loaded: those whose solve time drops most with a warm
 start, and those that are slowest to reload. Both are measured during the
 first passes; the held set could be chosen after pass 1 and left fixed, or
 revised now and then.
 
-Order within a pass: longest-expected-first, using each scenario's last solve
+Order within a pass: longest-expected-first, using each subproblem's last solve
 time, so the slow ones do not form the tail.
 
 ### 3.3 Across ranks
 
-- **Static ownership (proposed first).** Each rank owns a fixed set of
-  scenarios, as now. Keeps model affinity, so persistence works. The pass ends
-  with the slowest rank.
+- **Static ownership (phase 1; decided).** Each rank owns a fixed set of
+  subproblems, as now. Keeps model affinity, so persistence works. The pass
+  ends with the slowest rank.
 - **Dynamic sharing (later).** A shared counter (`MPI_Fetch_and_op` on a
-  window) hands out the next scenario to whichever rank is free. Balances
-  load, but a scenario lands on a rank that may not hold its model, so it
+  window) hands out the next subproblem to whichever rank is free. Balances
+  load, but a subproblem lands on a rank that may not hold its model, so it
   loses the warm start unless every rank can hold every model.
 
 ### 3.4 Python and C++ split
 
 Proposed: the spoke stays a Python class (communication with the hub,
 `update_Ws`, `send_bound`, the kill signal, the final Allreduce), and calls
-C++ through pybind11 for the pass: `run_pass(W) -> per-scenario bounds`,
+C++ through pybind11 for the pass: `run_pass(W) -> per-subproblem bounds`,
 releasing the GIL while the workers run. The C++ does no MPI. This is the
 main simplification relative to `FWAPH/groupController.hpp`, which overlays
 asynchronous MPI on its worker threads.
@@ -157,7 +162,9 @@ alone is not a reason: the Python spoke with `gurobi_persistent` already keeps
 its gurobipy models between passes.
 
 Nonant ordering: the hub's flat W list must be mapped to the nonant order in
-each scenario's JSON file. `mpisppy/opt/aphfw.py` already does this for FW-APH.
+each subproblem's JSON file. `mpisppy/opt/aphfw.py` already does this for
+FW-APH. For bundles, the files have to be written per bundle (whoever writes
+them; see section 7).
 
 ### 3.5 Question 1a: does the aphfw_cpp solver layer fit?
 
@@ -177,11 +184,12 @@ code is needed. Changes needed:
    the caller is told to discard it. That is right for the kill signal, but a
    timed-gap stop done with `terminate()` also ends as `GRB_INTERRUPTED`, and
    its best bound must be kept. The interface has to tell the two apart.
-3. **One GRBEnv per scenario.** Each `GurobiInterface` constructs its own
+3. **One GRBEnv per subproblem.** Each `GurobiInterface` constructs its own
    environment. With many models per rank that is memory and, under some
    license types, a license checkout per environment. Gurobi does not allow
    concurrent solves of models in one environment, so the natural layout is
-   one environment per worker thread, which ties each scenario to a worker.
+   one environment per worker thread, which ties each held subproblem to a
+   worker.
 4. **A timed gap rule in C++.** Done as a C++ callback it costs no Python per
    invocation. Needs a callback in each solver child.
 5. Smaller: `fullObjectiveRebuild()` rebuilds the whole objective for a W-only
@@ -209,7 +217,7 @@ or uc) and with CPLEX and Xpress.
 
 Write the subproblem as
 $L_s(W_s) = \min_{x \in X_s} f_s(x) + W_s^\top x_N$, where $x_N$ are the
-nonants and $X_s$ is the scenario's feasible set. W enters only the
+nonants and $X_s$ is the feasible set of subproblem $s$. W enters only the
 objective.
 
 **Feasibility cuts need no update.** An inequality valid for $X_s$ (or for
@@ -242,9 +250,12 @@ bound tightening from the hub (it shrinks the feasible set).
 
 ## 5. Bound transfer between W values
 
+Phase 1 (decided): the box transfer below. The LP-dual form after it needs a
+root LP we solve ourselves, so it waits on section 4.
+
 This is what makes skipped hub iterations, and partial passes, cheap to bound.
 
-Let $\underline{L}_s(W)$ be any valid lower bound for scenario $s$ at $W$
+Let $\underline{L}_s(W)$ be any valid lower bound for subproblem $s$ at $W$
 (a MIP best bound, for instance) and let $l \le x_N \le u$ hold on $X_s$.
 For any $W'$ and $x \in X_s$,
 $f_s(x) + W'^\top x_N = f_s(x) + W^\top x_N + (W' - W)^\top x_N$, so
@@ -267,12 +278,13 @@ ourselves, since a MIP solve does not return root duals with cuts.
 Uses:
 
 - **Skipped hub iterations.** Any hub W can be bounded from the last pass in a
-  few vector operations per scenario.
-- **Mixed passes.** A pass's bound can combine scenarios solved at the new $W'$
-  with scenarios still only solved at an older $W$, each term transferred to
-  $W'$. Every term is a lower bound on $L_s(W'_s)$, so the sum is valid when
-  $\sum_s p_s W'_s = 0$. This allows a bound to be reported before the pass
-  ends, and lets idle workers start the next W on finished scenarios.
+  few vector operations per subproblem.
+- **Mixed passes.** A pass's bound can combine subproblems solved at the new
+  $W'$ with subproblems still only solved at an older $W$, each term
+  transferred to $W'$. Every term is a lower bound on $L_s(W'_s)$, so the sum
+  is valid when $\sum_s p_s W'_s = 0$. This allows a bound to be reported
+  before the pass ends, and would let idle workers start the next W on
+  finished subproblems (question 4 in section 7).
 
 ## 6. Looking ahead: sampled bounds (MRP)
 
@@ -288,12 +300,27 @@ question; W = 0 gives the wait-and-see bound.)
 
 ## 7. Questions for DLW
 
-1. (Answered: capacity means both cores and memory; section 3.2.)
-2. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
-   drops them), or a separate step before the run?
-3. Static ownership first (3.3)?
-4. Bundles: should the dispatcher's unit be a proper bundle from the start?
-5. Is the bound transfer of section 5 in phase 1, or after the dispatcher works?
+Decided:
+
+- Capacity means both cores (K) and memory (M); section 3.2.
+- Static ownership first; section 3.3.
+- The unit of work is a subproblem (a scenario or a proper bundle); section 1.
+- The bound transfer is in phase 1; section 5.
+
+Open:
+
+1. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
+   drops them), or a separate step before the run? Kept open on purpose.
+2. Bundles need per-bundle files. `ProperBundler.scenario_creator` returns
+   each bundle as one model (built with `create_EF`), so bundles are what
+   `local_scenarios` holds and `write_scenario_files` should write one file
+   set per bundle as it stands. Not tried.
+3. With M < N_r, does the spoke build every Pyomo model at startup at all?
+   Tied to question 1.
+4. Pipelining: once a rank's subproblems are done at $W$, may its idle workers
+   start the next W while other ranks finish (section 5, mixed passes)? That
+   changes a pass from "one W" to "a W per subproblem", so it is a decision,
+   not a detail.
 
 ## 8. Things to measure before committing to details
 
