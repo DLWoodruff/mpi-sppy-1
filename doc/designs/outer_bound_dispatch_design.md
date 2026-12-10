@@ -283,7 +283,7 @@ Uses:
   $W'$ with subproblems still only solved at an older $W$, each term
   transferred to $W'$. Every term is a lower bound on $L_s(W'_s)$, so the sum
   is valid when $\sum_s p_s W'_s = 0$. This allows a bound to be reported
-  before the pass ends. It would also let idle workers start the next W on
+  before the pass ends; that early bound is in phase 1 (decided). It would also let idle workers start the next W on
   finished subproblems (pipelining); that is not in phase 1 (decided): in
   phase 1 a pass is one W, and workers wait for the next pass.
 
@@ -308,6 +308,8 @@ Decided:
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
 - The box bound transfer is in phase 1; the LP-dual form is not; section 5.
 - No pipelining in phase 1: a pass is one W; section 5.
+- The early bound (reported before a pass ends, by box transfer for the
+  subproblems not yet solved at the pass's W) is in phase 1; section 5.
 
 Open:
 
