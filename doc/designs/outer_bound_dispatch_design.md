@@ -250,8 +250,8 @@ bound tightening from the hub (it shrinks the feasible set).
 
 ## 5. Bound transfer between W values
 
-Phase 1 (decided): the box transfer below. The LP-dual form after it needs a
-root LP we solve ourselves, so it waits on section 4.
+Phase 1 (decided): the box transfer below, and only that. The LP-dual form
+after it needs a root LP we solve ourselves, so it waits on section 4.
 
 This is what makes skipped hub iterations, and partial passes, cheap to bound.
 
@@ -283,8 +283,9 @@ Uses:
   $W'$ with subproblems still only solved at an older $W$, each term
   transferred to $W'$. Every term is a lower bound on $L_s(W'_s)$, so the sum
   is valid when $\sum_s p_s W'_s = 0$. This allows a bound to be reported
-  before the pass ends, and would let idle workers start the next W on
-  finished subproblems (question 4 in section 7).
+  before the pass ends. It would also let idle workers start the next W on
+  finished subproblems (pipelining); that is not in phase 1 (decided): in
+  phase 1 a pass is one W, and workers wait for the next pass.
 
 ## 6. Looking ahead: sampled bounds (MRP)
 
@@ -305,7 +306,8 @@ Decided:
 - Capacity means both cores (K) and memory (M); section 3.2.
 - Static ownership first; section 3.3.
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
-- The bound transfer is in phase 1; section 5.
+- The box bound transfer is in phase 1; the LP-dual form is not; section 5.
+- No pipelining in phase 1: a pass is one W; section 5.
 
 Open:
 
@@ -317,10 +319,6 @@ Open:
    set per bundle as it stands. Not tried.
 3. With M < N_r, does the spoke build every Pyomo model at startup at all?
    Tied to question 1.
-4. Pipelining: once a rank's subproblems are done at $W$, may its idle workers
-   start the next W while other ranks finish (section 5, mixed passes)? That
-   changes a pass from "one W" to "a W per subproblem", so it is a decision,
-   not a detail.
 
 ## 8. Things to measure before committing to details
 
