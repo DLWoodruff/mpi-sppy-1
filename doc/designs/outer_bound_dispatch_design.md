@@ -319,7 +319,7 @@ Decided:
   with `--scenarios-per-bundle` fails in `SPBase._verify_nonant_names`,
   because `write_scenario_lp_mps_files_only` does not forward
   `turn_off_names_check` (the bundle-pickling path does). The test ran with
-  that option injected.
+  that option injected. Fixed by PR #979.
 - The early bound (reported before a pass ends, by box transfer for the
   subproblems not yet solved at the pass's W) is in phase 1; section 5.
 
