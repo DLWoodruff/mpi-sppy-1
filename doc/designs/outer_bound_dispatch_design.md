@@ -102,19 +102,29 @@ storage it owns, so a read for the next pass cannot overwrite it.
 
 ### 3.2 Within a rank
 
-Two parameters, which the request's "capacity of a rank" could mean either of:
+A rank's capacity is limited by both cores and memory, so there are two
+parameters:
 
 - **K**, simultaneous solves on a rank (worker threads). With solver threads
   per solve, K times that is the core budget; it has to fit under
   `--max-solver-threads`.
-- **M**, live models on a rank (memory). K ≤ M ≤ N_r, where N_r is the number
-  of scenarios the rank owns.
+- **M**, models held in memory on a rank. K ≤ M ≤ N_r, where N_r is the
+  number of scenarios the rank owns.
 
-If M = N_r every model stays live and gets the solver's warm start (section
-3.5). If M < N_r models are evicted and reloaded from their MPS files; the
-dispatcher can keep a small per-scenario record across eviction (last
-incumbent, for a MIP start; basis status vectors; last bound and the W it was
-for) so a reload is not a cold start.
+M < N_r is a case the design has to handle, not an option. A model that is not
+held is loaded from its MPS file when its turn comes and dropped after. To
+keep a reload from being a cold start, the dispatcher keeps a small record for
+every scenario, held or not: the last incumbent (for a MIP start), the basis
+status vectors, and the last bound with the W it was for (for section 5).
+
+Which models to hold. Every pass visits every scenario once, in a cycle, and
+least-recently-used eviction misses on every access of a cyclic pattern. So
+instead: hold a fixed set of M − K scenarios for the whole run, and stream the
+rest through the remaining K slots. The held set should be the scenarios that
+gain most from staying loaded: those whose solve time drops most with a warm
+start, and those that are slowest to reload. Both are measured during the
+first passes; the held set could be chosen after pass 1 and left fixed, or
+revised now and then.
 
 Order within a pass: longest-expected-first, using each scenario's last solve
 time, so the slow ones do not form the tail.
@@ -278,7 +288,7 @@ question; W = 0 gives the wait-and-see bound.)
 
 ## 7. Questions for DLW
 
-1. "Capacity of a rank": cores (K), memory (M), or both?
+1. (Answered: capacity means both cores and memory; section 3.2.)
 2. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
    drops them), or a separate step before the run?
 3. Static ownership first (3.3)?
@@ -289,7 +299,8 @@ question; W = 0 gives the wait-and-see bound.)
 
 - Gurobi warm-start behavior (3.6) on sslp and uc, and the same for CPLEX and
   Xpress.
-- Cost of reloading a model from MPS versus solving it, to decide whether
-  M < N_r is worth supporting.
+- Cost of reloading a model from MPS versus solving it, and how much of a
+  warm start survives a reload with the saved incumbent and basis. These
+  choose the held set (3.2).
 - Quality of the box transfer (section 5) along a real PH run: transferred
   bound versus a fresh solve, iteration by iteration.
