@@ -267,8 +267,20 @@ bound tightening from the hub (it shrinks the feasible set).
   cuts it generated; Xpress has cut-pool routines that may. If a solver can
   give its root model with cuts, dual reductions have to be off for it to be
   reusable.
-- Our own separation on the root LP (Gomory from the optimal tableau, covers,
-  MIR). Work, and probably weaker than the solver's.
+- COIN-OR Cgl (Cut Generation Library). A C++ library of separators (Gomory,
+  MIR, knapsack and flow covers, lift-and-project, clique, probing, and
+  others) that work on an LP relaxation through COIN-OR's Osi solver
+  interface, usually with Clp as the LP solver. It is C++, so it fits the
+  dispatcher: read a subproblem's MPS file into Osi/Clp, solve the root LP,
+  separate, add the cuts, repeat, and keep each subproblem's cut set between
+  passes. The root LP with its cuts also gives the duals that the LP-dual
+  transfer of section 5 needs. Any generator that reads an objective cutoff
+  from the solver (CglProbing can) has to run without one, or its cuts are
+  valid only for the W they were made at. License EPL-2.0. Not installed in
+  the mpisppy12 environment. To verify: which generators use the objective,
+  and how close Cgl's root bound gets to the MIP solver's root bound.
+- Our own separation on the root LP, if Cgl does not serve. Work, and
+  probably weaker than the solver's.
 - Not carrying cuts at all and relying on section 5's bound transfer.
 
 ## 5. Bound transfer between W values
