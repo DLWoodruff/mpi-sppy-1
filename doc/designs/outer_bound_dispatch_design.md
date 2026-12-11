@@ -164,7 +164,12 @@ its gurobipy models between passes.
 Nonant ordering: the hub's flat W list must be mapped to the nonant order in
 each subproblem's JSON file. `mpisppy/opt/aphfw.py` already does this for
 FW-APH. For bundles, the files have to be written per bundle (whoever writes
-them; see section 7).
+them; see section 8).
+
+A pass need not change W. If it instead sets each subproblem's nonant bounds
+to a candidate $\hat{x}$ (W off), the same pass evaluates that candidate: the
+work an xhat spoke does today in Pyomo. So the C++ could serve both bounds,
+with the pass's change to the subproblems as its input. Section 7.
 
 ### 3.5 Question 1a: does the aphfw_cpp solver layer fit?
 
@@ -334,7 +339,35 @@ so it keeps the gap estimator conservative, at the price of a looser
 estimate. (Where W for new sampled scenarios would come from is an open
 question; W = 0 gives the wait-and-see bound.)
 
-## 7. Questions for DLW
+## 7. Looking ahead: runs without Pyomo models
+
+Today every cylinder builds a full Pyomo model for every subproblem
+(question 1 in section 8). Because the C++ reads MPS/JSON files, a run whose
+input is a file directory (`--mps-files-directory`) need not.
+
+**The FW-APH hub.** What `mpisppy/opt/aphfw.py` does with its Pyomo models,
+apart from writing the files:
+
+| hub use of Pyomo | needs the full model? |
+|---|---|
+| writing the MPS/JSON/rho files | no, when the input is already a file directory |
+| `_sync_cpp_to_pyomo`: x, W, xbar and rho from the C++ into the nonants, for extensions | no; a skeleton has the nonants |
+| `_push_bounds_to_cpp`: nonant bounds and fixings (e.g. `ReducedCostsFixer`) to the C++ | no, but the skeleton needs the nonant bounds, which the agnostic skeleton does not carry; they could be read from the MPS file |
+| `_write_back_to_pyomo`: the final x, for the denouement and objective evaluation | yes, for a user `scenario_denouement` and for objective values computed in Pyomo; without a full model those come from the C++ |
+| `rho_setter`, CoeffRho, grad-rho, sensi-rho | they read the full model (cost coefficients) or solve with Pyomo; per-nonant rho from `_rho.csv`, as `mps_module` reads it, would replace them |
+
+So a hub built on skeletons (as in the agnostic driver) is plausible when the
+input is a file directory and the run uses neither those rho setters nor
+extensions that read the whole model.
+
+**The spokes.** Each spoke builds its own models, so a run without Pyomo
+needs every spoke to work from the files too:
+
+- Lagrangian: the dispatcher of section 3.
+- xhat spokes: evaluating a candidate is a pass with the nonants fixed (end of
+  section 3.4), so the same C++ could do it.
+
+## 8. Questions for DLW
 
 Decided:
 
@@ -390,7 +423,7 @@ Open:
 2. With M < N_r, does the spoke build every Pyomo model at startup at all?
    Tied to question 1.
 
-## 8. Things to measure before committing to details
+## 9. Things to measure before committing to details
 
 - Gurobi warm-start behavior (3.6) on uc (sslp done), and the same for CPLEX
   and Xpress.
