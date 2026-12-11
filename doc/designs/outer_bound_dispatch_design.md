@@ -362,6 +362,30 @@ Open:
 
 1. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
    drops them), or a separate step before the run? Kept open on purpose.
+   Notes (2026-12-10, no decision):
+   - Today `generic_cylinders` always builds a full Pyomo model for every
+     subproblem on every cylinder: each input path goes through a
+     `scenario_creator` that returns a Pyomo `ConcreteModel` (a model module;
+     `--mps-files-directory`, via `mps_reader.read_mps_and_create_pyomo_model`;
+     `--smps-dir`; unpickled scenarios or bundles). The FW-APH hub also builds
+     them, then writes its MPS files from them.
+   - `--mps-files-directory` reads the same `{name}.mps` + `{name}_nonants.json`
+     (+ optional `_rho.csv`) set that `--write-scenario-lp-mps-files-dir`
+     writes and the dispatcher would read. When the user's input is that
+     directory, nobody has to write files; the dispatcher can read the
+     input.
+   - The agnostic driver (`mpisppy/agnostic/agnostic.py`, not
+     `generic_cylinders`) shows that the cylinder machinery does not need the
+     full model: for an AMPL, GAMS or gurobipy guest it builds a skeleton
+     Pyomo model with only the nonant `Var`s, a zero objective (for the sense,
+     and for W and prox terms), the tree node list and the probability. A
+     dispatcher spoke could build the same skeleton from each JSON file, so
+     `W_from_flat_list`, the communicators and the hub's W layout work
+     unchanged, and all N_r skeletons fit in memory even when M < N_r.
+   - When the input is a model module, someone has to build each Pyomo model
+     once to write its files. A spoke that builds, writes and drops one model
+     at a time keeps its memory peak at one model (question 2). The hub
+     builds the full models anyway, so it could write them instead.
 
 2. With M < N_r, does the spoke build every Pyomo model at startup at all?
    Tied to question 1.
