@@ -266,7 +266,33 @@ solves as fast as a live one, so the cost of not holding a model is the
 reload itself. On sslp that is negligible; on uc it is about 12% of a solve.
 So the held set should favor the subproblems that are slowest to reload
 relative to their solve time; the warm-start gain does not distinguish them.
-Still to do: CPLEX and Xpress, and a uc case whose solves go past the root.
+Still to do: a uc case whose solves go past the root.
+
+**CPLEX and Xpress** (2026-12-10), same W sequences, same three methods, one
+thread, relative gap 1e-4. CPLEX 22.1.1 full edition; Xpress 10.0.0
+community edition, so sslp only (uc is over its size limit; Xpress on uc
+needs the cluster). Work is CPLEX deterministic ticks or Xpress work units,
+not comparable across solvers. Median per-re-solve work ratio against cold:
+
+| solver, instance | warm / cold | cold + start / cold | nodes (warm, cold, cold + start) |
+|---|---|---|---|
+| CPLEX, sslp (300 re-solves) | 0.88 | 0.95 | 263,556; 292,617; 273,614 |
+| CPLEX, uc (50 re-solves) | 0.70 | 0.68 | 0; 0; 0 (all at the root) |
+| Xpress, sslp (300 re-solves) | 0.99 | 1.01 | 56,067; 57,218; 48,121 |
+
+- CPLEX keeps every earlier solution as a MIP start: the live model held 2
+  to 27 of them before a re-solve. On sslp that pool beats the single saved
+  incumbent (0.88 against 0.95). On uc both save about 30%, much more than
+  with Gurobi (about 5 to 10%).
+- On uc, CPLEX warm and cold-plus-start have the same simplex count, exactly,
+  as with Gurobi: no LP basis reuse.
+- Xpress gains nothing measurable on sslp either way.
+- Reading a uc model from MPS took CPLEX 139 ms, against about 0.7 s per
+  solve (Gurobi: 88 ms against 0.75 s).
+
+So the conclusion for section 3.2 holds for CPLEX with one change: saving
+only the last incumbent loses CPLEX's pool of earlier ones, which mattered on
+sslp. The per-subproblem record could keep the last few incumbents.
 
 ## 4. Question 2: root-node cuts under a new W
 
@@ -452,8 +478,9 @@ Open:
 
 ## 9. Things to measure before committing to details
 
-- Warm-start behavior (3.6) with CPLEX and Xpress (Gurobi done on sslp and
-  uc), and on an instance whose solves go past the root node.
+- Warm-start behavior (3.6) on an instance whose solves go past the root
+  node, and Xpress on uc (cluster). Gurobi and CPLEX done on sslp and uc;
+  Xpress on sslp.
 - Cost of reloading a model from MPS versus solving it, and how much of a
   warm start survives a reload with the saved incumbent and basis. These
   choose the held set (3.2).
