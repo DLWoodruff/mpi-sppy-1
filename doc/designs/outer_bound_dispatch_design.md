@@ -118,18 +118,20 @@ parameters:
 M < N_r is a case the design has to handle, not an option. A model that is not
 held is loaded from its MPS file when its turn comes and dropped after. To
 keep a reload from being a cold start, the dispatcher keeps a small record for
-every subproblem, held or not: the last incumbent (for a MIP start), the basis
-status vectors, and the last bound with the W it was for (for section 5).
+every subproblem, held or not: the last incumbent (for a MIP start) and the
+last bound with the W it was for (for section 5). On sslp and uc the
+incumbent is all a live Gurobi model gains over a reloaded one (section 3.6),
+so no basis is kept.
 
 Which models to hold. Every pass visits every subproblem once, in a cycle,
 and least-recently-used eviction misses on every access of a cyclic pattern.
 So instead: hold a fixed set of M − K subproblems for the whole run, and stream
 the rest through the remaining K slots. The held set should be the subproblems
-that
-gain most from staying loaded: those whose solve time drops most with a warm
-start, and those that are slowest to reload. Both are measured during the
-first passes; the held set could be chosen after pass 1 and left fixed, or
-revised now and then.
+that gain most from staying loaded. With the incumbent saved, that gain is
+the reload time (section 3.6), so: the subproblems with the largest reload
+time relative to their solve time. Both are measured during the first passes;
+the held set could be chosen after pass 1 and left fixed, or revised now and
+then.
 
 Order within a pass: longest-expected-first, using each subproblem's last solve
 time, so the slow ones do not form the tail.
@@ -210,12 +212,14 @@ again:
 
 - `Loaded MIP start from previous solve`: the previous incumbent is reused as a
   MIP start (it stays feasible, since only the objective changed).
-- The root LP re-solves from the previous basis (few simplex iterations).
 - Root cuts are regenerated and the search starts a new tree; no cuts or nodes
   carry over.
 
-So persistence buys the incumbent and the LP warm start, not the cuts. Section
-4 asks whether we can carry cuts ourselves.
+On sslp and uc (below) a live model and a reloaded model given the previous
+solution as a MIP start do exactly the same number of simplex iterations, so
+Gurobi does not reuse the LP basis for a MIP re-solve either. Persistence buys
+the incumbent, and nothing else we can measure. Section 4 asks whether we can
+carry cuts ourselves.
 
 **sslp_15_45_10** (2026-12-10). A serial PH run (rho 10, 30 iterations) gave
 each scenario's W sequence. Each scenario's Lagrangian subproblem (705
@@ -229,17 +233,40 @@ changes, three ways, with Gurobi 12.0.2, `Threads=1`, `MIPGap=1e-4`:
 | cold + previous solution as MIP start | 39.9 | 40.1 | 111,820 | 1,498,370 |
 
 - Warm and cold-plus-start have the same node and simplex counts, exactly.
-  On this instance everything a live model gains is the MIP start; the LP
-  warm start makes no visible difference (the root LP has 60 rows).
+  Everything a live model gains is the MIP start.
 - The gain is about 10% in total and uneven per re-solve: median ratio to
   cold 0.94, quartiles 0.77 and 1.09; faster in 60% of re-solves.
 - Reading a model from MPS took 0.4 ms, against about 0.13 s per solve.
 - All three methods agreed on the objective to 6e-9 relative.
 
-For section 3.2 this means: on sslp, evicting a model and reloading it with
-its saved incumbent loses nothing measurable, so the choice of held set
-would not matter. One small instance with fast solves; to repeat on uc,
-where the root LP is larger, and with CPLEX and Xpress.
+**uc, 5 scenarios** (`examples/uc`, 5scenarios_r1; 2026-12-10). Serial PH
+with uc's own rho setter (`_rho_setter`), 10 iterations. A subproblem has
+54,757 variables (20,318 binary), 62,377 rows and 4,080 nonants; W was
+nonzero on 170 to 300 of them, with |W| up to about 7. Same three methods and
+settings:
+
+| method | Gurobi work, 50 re-solves | solve time (s) | nodes | simplex iterations |
+|---|---|---|---|---|
+| warm: one live model, objective updated | 72.4 | 37.8 | 50 | 241,525 |
+| cold: read from MPS for every W | 78.1 | 40.3 | 50 | 282,209 |
+| cold + previous solution as MIP start | 68.5 | 36.1 | 50 | 241,525 |
+
+- Every solve finished at the root node.
+- Warm and cold-plus-start again have the same simplex count, exactly. Here
+  cold-plus-start used less Gurobi work than warm (68.5 against 72.4) for the
+  same iterations; I do not know why.
+- Against cold, both were faster in every re-solve: work ratio median 0.95
+  for warm and 0.90 for cold-plus-start.
+- Reading a model from MPS took 88 ms (a 35 MB file), against about 0.75 s
+  per solve.
+- The methods agreed on the objective to 8e-5 relative (within the 1e-4 gap).
+
+For section 3.2: on both instances, a model reloaded with its saved incumbent
+solves as fast as a live one, so the cost of not holding a model is the
+reload itself. On sslp that is negligible; on uc it is about 12% of a solve.
+So the held set should favor the subproblems that are slowest to reload
+relative to their solve time; the warm-start gain does not distinguish them.
+Still to do: CPLEX and Xpress, and a uc case whose solves go past the root.
 
 ## 4. Question 2: root-node cuts under a new W
 
@@ -425,8 +452,8 @@ Open:
 
 ## 9. Things to measure before committing to details
 
-- Gurobi warm-start behavior (3.6) on uc (sslp done), and the same for CPLEX
-  and Xpress.
+- Warm-start behavior (3.6) with CPLEX and Xpress (Gurobi done on sslp and
+  uc), and on an instance whose solves go past the root node.
 - Cost of reloading a model from MPS versus solving it, and how much of a
   warm start survives a reload with the saved incumbent and basis. These
   choose the held set (3.2).
