@@ -134,9 +134,8 @@ cold start, every subproblem has a small *record*, kept by its home rank
 
 - the last incumbent, or the last few: CPLEX gains from several (section 3.7);
 - the last bound, with the W it was for (for section 5, in phase II);
-- an exponentially weighted moving mean and variance of its solve time, with
-  one weight for both (its value is left to the implementation), for the
-  dispatch order (section 3.3).
+- an exponentially weighted moving mean of its solve time (the weight is
+  left to the implementation), for the dispatch order (section 3.3).
 
 On sslp and uc the incumbent is all a live Gurobi model gains over a reloaded
 one (section 3.7), so no basis is kept.
@@ -200,15 +199,10 @@ Proposed:
   tried; the order is a policy.
 - **Order inside a cluster.** A free worker slot claims the cluster's
   unclaimed subproblem with the longest expected solve time (the moving
-  mean in its record), so the slow ones do not form the tail, with one
-  exception for held models. Let $u$ be the cluster's longest unclaimed
-  subproblem and $h$ the rank's longest unclaimed held one, with moving
-  means $\mu$ and standard deviations $\sigma$. The rank takes $h$ if
-  $\mu_u - \mu_h \le \sqrt{\sigma_u^2 + \sigma_h^2}$: within one standard
-  deviation of the difference, the estimates cannot order the two, so
-  keeping a live model in use costs nothing on average. The multiple is
-  fixed at one. A subproblem's $\sigma$ counts as 0 until it has two solve
-  times, so the first passes are plain longest-first.
+  mean in its record), so the slow ones do not form the tail. Whether the
+  rank holds its model plays no part: estimates are never equal, so a
+  tie-break would never apply, and a rule preferring held models within one
+  standard deviation lost on sslp (section 3.9).
 - **Steals across clusters.** When a cluster has nothing left to claim, its
   ranks try other clusters, chosen at random, with the same atomic claim. A
   thief reads the subproblem's W and record from the home rank, loads the
@@ -261,7 +255,7 @@ References for this section:
 |---|---|---|
 | MPS and nonant JSON files | never (written once) | written to the shared filesystem, one flat directory as `write_scenario_files` writes it; at startup each cluster copies its own subproblems' files to node-local storage and reads only from there after that |
 | the pass's W and nonant bounds for a subproblem | every pass | memory of the home rank, in a window; a thief reads them with `MPI_Get` |
-| the record (incumbents, last bound and its W, moving mean and variance of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
+| the record (incumbents, last bound and its W, moving mean of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
 | live solver models | - | the rank that holds them |
 
 Why a thief has to read W from the home rank: no rank can hold every
@@ -478,7 +472,7 @@ printed once by the spoke's rank 0.
 | passes | passes completed; hub W values skipped; pass wall time (min, mean, max) |
 | balance | worker utilization: total solve time / (K × ranks × total pass time); tail per pass, from the first rank finding nothing to claim to the end of the pass (mean, max) |
 | steals | attempts and successes; a success is a stolen file read from the shared filesystem: count, bytes and read time |
-| models | solves on a held model; reloads from node-local storage (count, read time); times the held-model rule (section 3.3) chose $h$ over $u$ |
+| models | solves on a held model; reloads from node-local storage (count, read time) |
 | solves | by outcome: finished to gap; stopped with an incumbent; stopped with none (bound only); interrupted by the kill signal; failed |
 | startup | time the hub spent writing files, if it wrote them; time and bytes to copy files to node-local storage |
 | MPI | time per claim (one `MPI_Compare_and_swap`), mean and max: long claims are the stall of issue #869 |
@@ -518,8 +512,8 @@ depend on:
 Orders compared:
 
 - *static*: each rank solves only its own subproblems, longest first;
-- *longest-first*: the cluster's longest unclaimed subproblem (section 3.3
-  as written, held models only as a tie-breaker), then steals;
+- *longest-first*: the cluster's longest unclaimed subproblem, then steals
+  (section 3.3);
 - *owner-first*: a rank's own subproblems longest first, then the cluster's
   longest, then steals (the usual work-stealing order);
 - *affinity*: longest-first, but a rank skips a subproblem whose home rank
@@ -546,10 +540,11 @@ all slots and the longest single solve), passes after the first:
   (uc, $\sigma = 1$: the longest subproblem goes to a rank that must reload
   it); affinity and reload-aware lose up to 9% (sslp, measured: 1.20
   against 1.10); owner-first loses 21% on sslp.
-- The held-model rule of section 3.3 (one standard deviation of the
-  difference), added to longest-first: sslp 1.10 to 1.18 (worse), uc 1.10
-  to 1.08 (better). It does not use the reload cost, which is what decides
-  whether preferring a held model pays.
+- A rule preferring a rank's held model when the two means differ by at
+  most one standard deviation of their difference, added to longest-first:
+  sslp 1.10 to 1.18 (worse), uc 1.10 to 1.08 (better). It does not use the
+  reload cost, which is what decides whether preferring a held model pays.
+  Dropped (section 8).
 - Cluster size, longest-first with steals, sslp measured: 1.48 with one rank
   per cluster, 1.19 with 8, 1.10 with 32. Steals across clusters add
   little once clusters are large: 1.111 without them and 1.096 with them at
@@ -753,11 +748,11 @@ Decided:
 - Homes stay fixed to the hub's layout, and steals do all the balancing
   (2026-12-17); section 3.3. Homes assigned from solve-time averages are
   revisited only if the simulation in section 9 shows steals fall short.
-- Inside a cluster the order is longest-expected-first; a rank takes its
-  longest held subproblem instead when the two means differ by at most one
-  standard deviation of their difference, a fixed multiple (2026-12-17);
-  section 3.3. Solve times are kept as exponentially weighted moving mean
-  and variance.
+- Inside a cluster the order is longest-expected-first, with no preference
+  for held models (2026-12-17): estimates are never equal, so a tie-break
+  never applies, and a one-standard-deviation preference lost on sslp
+  (section 3.9). Section 3.3. Solve times are kept as an exponentially
+  weighted moving mean.
 
 - A rank that steals a subproblem from another cluster reads its file from
   the shared filesystem (2026-12-17); section 3.4. Sending it over MPI is
