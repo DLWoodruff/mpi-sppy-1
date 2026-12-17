@@ -11,22 +11,30 @@ bounders, and the stochastic (sampled) bounds of section 6, come later.
 A Lagrangian spoke today solves every one of its scenarios, at one W, on every
 pass, and each rank must hold all of its scenarios as live Pyomo models with
 live solver instances. The number of ranks given to the spoke therefore sets
-both its memory and its concurrency. We want a spoke where:
+both its memory and its concurrency, and every pass ends with the slowest
+rank. We want a spoke where:
 
-- a rank can own more subproblems than it can solve at once (and, possibly,
+- any rank can solve any subproblem, so ranks that run out of work take it
+  from ranks that have not (dispatch across ranks);
+- a rank can have more subproblems than it can solve at once (and, possibly,
   more than it can hold in memory at once);
 - a parameter sets the number of simultaneous solves on a rank;
 - all ranks solve for the same W, and keep dispatching until every subproblem
   has a bound at that W, then report one bound;
 - hub iterations that arrive while a pass is running are skipped (they get no
-  bound of their own; see section 5 for a cheap bound for them).
+  bound of their own; see section 5 for a cheap bound for them);
+- the same code runs on one rank and on up to about 10,000.
+
+The case DLW has in mind: 2 to 4 simultaneous solves on a rank, and about
+twice that many subproblems per rank. The arithmetic in section 3.4 uses 4
+and 8.
 
 The unit of work is a *subproblem*: a scenario, or a proper bundle when the
 run uses bundles. From section 3 on, "subproblem" means that unit.
 
 The dispatch would be written in C++, borrowing the solver layer from
 `mpisppy/aphfw_cpp`, but much simpler than the FW-APH group controller: no
-Frank-Wolfe, no asynchronous MPI inside the C++.
+Frank-Wolfe, and MPI calls on one thread only (section 3.5).
 
 ## 2. What is in place now
 
@@ -94,15 +102,18 @@ $\sum_s p_s W_s = 0$ before solving (`project_W_to_zero_sum`).
 
 ### 3.1 Unit of work: a pass
 
-A *pass* is one W (one accepted hub `write_id`) and every subproblem the
-cylinder owns. A pass ends when each subproblem has a bound at that W (a
-solver best bound, possibly from a stopped solve). Then one Allreduce of
-$\sum_s p_s \underline{L}_s(W_s)$ over the cylinder, with $s$ running over
-subproblems and $p_s$ their probabilities, gives the bound to send.
+A *pass* is one W (one accepted hub `write_id`) and every subproblem of the
+cylinder. A pass ends when each subproblem has a bound at that W (a solver
+best bound, possibly from a stopped solve). Each rank sums
+$p_s \underline{L}_s(W_s)$ over the subproblems it solved, whichever rank they
+belong to, with $p_s$ their probabilities; one Allreduce of those partial sums
+over the cylinder gives the bound to send.
 
 At the start of a pass all ranks accept the same W, which the existing
-collective read already guarantees (section 2.2). The pass copies W into
-storage it owns, so a read for the next pass cannot overwrite it.
+collective read already guarantees (section 2.2). Each rank copies the W of
+its home subproblems (section 3.3) into storage the pass owns, so a read for
+the next pass cannot overwrite it, and other ranks can read it from there
+(section 3.4).
 
 ### 3.2 Within a rank
 
@@ -112,51 +123,166 @@ parameters:
 - **K**, simultaneous solves on a rank (worker threads). With solver threads
   per solve, K times that is the core budget; it has to fit under
   `--max-solver-threads`.
-- **M**, models held in memory on a rank. K ≤ M ≤ N_r, where N_r is the
-  number of subproblems the rank owns.
+- **M**, models held in memory on a rank, K ≤ M.
 
-M < N_r is a case the design has to handle, not an option. A model that is not
-held is loaded from its MPS file when its turn comes and dropped after. To
-keep a reload from being a cold start, the dispatcher keeps a small record for
-every subproblem, held or not: the last incumbent (for a MIP start) and the
-last bound with the W it was for (for section 5). On sslp and uc the
-incumbent is all a live Gurobi model gains over a reloaded one (section 3.6),
-so no basis is kept.
+A rank holds models for at most M of its home subproblems. Any other
+subproblem it solves, its own or one taken from another rank, is loaded from
+its MPS file when claimed and dropped after. To keep a reload from being a
+cold start, every subproblem has a small *record*, kept by its home rank
+(section 3.4):
+
+- the last incumbent, or the last few: CPLEX gains from several (section 3.7);
+- the last bound, with the W it was for (section 5);
+- a moving average of its solve time, for the dispatch order (section 3.3).
+
+On sslp and uc the incumbent is all a live Gurobi model gains over a reloaded
+one (section 3.7), so no basis is kept.
 
 Which models to hold. Every pass visits every subproblem once, in a cycle,
 and least-recently-used eviction misses on every access of a cyclic pattern.
-So instead: hold a fixed set of M − K subproblems for the whole run, and stream
-the rest through the remaining K slots. The held set should be the subproblems
-that gain most from staying loaded. With the incumbent saved, that gain is
-the reload time (section 3.6), so: the subproblems with the largest reload
-time relative to their solve time. Both are measured during the first passes;
-the held set could be chosen after pass 1 and left fixed, or revised now and
-then.
+So instead: hold a fixed set of M − K home subproblems for the whole run, and
+stream the rest through the remaining K slots. The held set should be the
+subproblems that gain most from staying loaded. With the incumbent saved, that
+gain is the reload time (section 3.7), so: the subproblems with the largest
+reload time relative to their solve time. Both are measured during the first
+passes; the held set could be chosen after pass 1 and left fixed, or revised
+now and then.
 
-Order within a pass: longest-expected-first, using each subproblem's last solve
-time, so the slow ones do not form the tail.
+### 3.3 Across ranks: full dispatch
 
-### 3.3 Across ranks
+Handing out independent tasks of uneven length to many processes is an old
+problem, studied as self-scheduling and as work stealing:
 
-- **Static ownership (phase 1; decided).** Each rank owns a fixed set of
-  subproblems, as now. Keeps model affinity, so persistence works. The pass
-  ends with the slowest rank.
-- **Dynamic sharing (later).** A shared counter (`MPI_Fetch_and_op` on a
-  window) hands out the next subproblem to whichever rank is free. Balances
-  load, but a subproblem lands on a rank that may not hold its model, so it
-  loses the warm start unless every rank can hold every model.
+- **Self-scheduling.** The tasks are in a fixed order and there is one shared
+  counter; a free process atomically takes the next index. Variants hand out
+  chunks that shrink as the queue empties (guided self-scheduling,
+  Polychronopoulos and Kuck, 1987; factoring, Hummel, Schonberg and Flynn,
+  1992). In MPI-3 the counter is one `MPI_Fetch_and_op` on a window. Two
+  ranks can never take the same index, so nothing has to be broadcast and no
+  solve has to be killed for a collision.
+- **Work stealing.** Each process works from its own queue; one that runs out
+  takes work from the queue of a randomly chosen victim (Blumofe and
+  Leiserson, 1999). Dinan et al. ("Scalable work stealing", SC09) did this
+  with one-sided communication on thousands of cores; ADLB (Lusk, Pieper and
+  Butler, 2010) is an MPI library for the same task-pool model. Hierarchical
+  variants steal inside a node before going to other nodes.
+- **Master-worker.** One process hands out all the work; Linderoth and Wright
+  (2003) ran stochastic decomposition this way on a computational grid. At
+  10,000 ranks the master would see every claim.
 
-### 3.4 Python and C++ split
+DLW's two starting ideas map onto these. Idea 1 (each rank picks its next
+subproblem itself and broadcasts the pick; on a collision the higher rank
+kills its solve) becomes self-scheduling: an atomic claim replaces the
+broadcast and the kill. Idea 2 (clusters of subproblems assigned to clusters
+of ranks) becomes the hierarchy below.
+
+Proposed:
+
+- **Home.** Each subproblem has a home rank: the rank that reads its W from
+  the hub, as the spoke's scenario ownership does now (including
+  `--lagrangian-rank-ratio`). The home rank keeps the subproblem's record and
+  its W for the pass (section 3.4), and holds its model if it is in the held
+  set. Homes do not move, so the hub read is unchanged.
+- **Clusters.** Ranks are grouped into clusters. By default a cluster is the
+  ranks on one compute node (`MPI_Comm_split_type` with
+  `MPI_COMM_TYPE_SHARED`), since they share memory and node-local storage; an
+  option sets a cluster size instead. A cluster's subproblems are its ranks'
+  home subproblems.
+- **Claims.** Every subproblem has a claim flag for the pass, set with an
+  atomic `MPI_Compare_and_swap` in an MPI window over the cylinder; each
+  cluster's flags are hosted by one of its ranks. Whoever sets the flag solves
+  the subproblem. Correctness does not depend on the order in which flags are
+  tried; the order is a policy.
+- **Order inside a cluster.** A free worker slot claims the cluster's
+  unclaimed subproblem with the longest expected solve time (the moving
+  average in its record), so the slow ones do not form the tail. A rank tries
+  its own held subproblems ahead of others of similar expected time, to keep
+  its live models in use.
+- **Steals across clusters.** When a cluster has nothing left to claim, its
+  ranks try other clusters, chosen at random, with the same atomic claim. A
+  thief reads the subproblem's W and record from the home rank, loads the
+  model from its MPS file, adds the bound to its own partial sum, and writes
+  the new incumbent, bound and solve time back to the home record.
+- **End of a pass.** A rank whose cluster has nothing left to claim, whose
+  own solves are done, and whose steal attempts have failed a set number of
+  times enters an `MPI_Iallreduce` of its partial sum, and keeps calling MPI
+  until it completes, so others can still claim from the flags it hosts.
+  Every subproblem is solved exactly once: each cluster claims all of its own
+  subproblems before its ranks stop, and each claimer finishes its solve
+  before it enters the reduction. Failed steals cost balance, never
+  correctness.
+- **MPI progress.** A claim is a passive-target RMA operation on a window
+  hosted by a rank that is busy solving. Issue #869: with MS-MPI, and with
+  MPICH without `MPICH_ASYNC_PROGRESS=1`, such an operation can wait until
+  the host makes an MPI call. The dispatching thread (section 3.5) therefore
+  calls MPI (`MPI_Win_flush` or a test) while it waits on its workers.
+
+A cluster could also take subproblems from other clusters in advance, by
+assigning homes longest-processing-time-first from the moving averages
+(Graham, 1969) instead of using the hub's layout. That moves records and
+models, and changes what each rank reads from the hub. Not proposed for
+phase 1; steals do the balancing.
+
+### 3.4 Where the data lives
+
+| data | changes | kept in |
+|---|---|---|
+| MPS and nonant JSON files | never (written once) | the shared filesystem, one flat directory as `write_scenario_files` writes it, opened by name and never listed; a cluster may copy its subproblems' files to node-local storage at startup |
+| the pass's W and nonant bounds for a subproblem | every pass | memory of the home rank, in a window; a thief reads them with `MPI_Get` |
+| the record (incumbents, last bound and its W, moving average of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
+| live solver models | - | the rank that holds them |
+
+Why a thief has to read W from the home rank: no rank can hold every
+subproblem's W. With uc's 4,080 nonants and 80,000 subproblems (10,000 ranks
+with 8 each), that is 326 million doubles, 2.6 GB, per rank.
+
+Why the record is not kept in files: it changes after every solve. A uc
+incumbent is 54,757 doubles (438 KB). With 4 solves at a time per rank and
+about 0.75 s per solve, writing it after every solve is 2.3 MB/s per rank, or
+23 GB/s from 10,000 ranks to the shared filesystem, plus the reads. A restart
+needs the records only when checkpointing is on, and the checkpoint code
+would write them then. One subdirectory per subproblem would add 80,000
+directories without changing any of this. One per cluster would tie the
+layout to node counts, which can change between runs.
+
+**What reloading from MPS costs, against keeping the model in memory.**
+Measured on one machine (section 3.7):
+
+- sslp: reading a subproblem took 0.4 ms against about 0.13 s per solve
+  (0.3%).
+- uc: 88 ms (Gurobi) and 139 ms (CPLEX) against about 0.75 s and 0.7 s per
+  solve (12% and 20%).
+- Given its saved incumbent, a reloaded model solved as fast as a live one
+  with Gurobi on both instances and with CPLEX on uc. CPLEX on sslp lost its
+  pool of earlier solutions: work ratio to cold 0.95 against 0.88.
+
+Those reads were from a local disk; whether the file was in the page cache
+was not recorded. Not measured: reads from a parallel filesystem while many
+ranks read at once. If every uc solve reloaded from the shared filesystem,
+each solve slot would read 35 MB per 0.75 s, about 47 MB/s, and 4 slots on
+each of 10,000 ranks would need 1.9 TB/s. So reloads have to be the
+exception (steals, and home subproblems outside the held set), which is how
+the scheme above works, or come from node-local storage.
+
+### 3.5 Python and C++ split
 
 Proposed: the spoke stays a Python class (communication with the hub,
-`update_Ws`, `send_bound`, the kill signal, the final Allreduce), and calls
-C++ through pybind11 for the pass: `run_pass(W) -> per-subproblem bounds`,
-releasing the GIL while the workers run. The C++ does no MPI. This is the
-main simplification relative to `FWAPH/groupController.hpp`, which overlays
-asynchronous MPI on its worker threads.
+`update_Ws`, `send_bound`, the kill signal), and calls C++ through pybind11
+for the pass, releasing the GIL while it runs. The C++ gets the cylinder
+communicator from mpi4py and does the dispatch MPI of section 3.3 (claims,
+steals, the gets and puts of section 3.4, the final `MPI_Iallreduce`). All of
+those calls are made by one thread, the calling thread, which hands
+subproblems to K worker threads that only solve. So the C++ needs only
+`MPI_THREAD_FUNNELED`, the level that matters on clusters that do not offer
+`MPI_THREAD_MULTIPLE` (issue #860). This is still much simpler than
+`FWAPH/groupController.hpp`, which overlays asynchronous MPI on its worker
+threads.
 
 The kill signal maps onto what is already there: `SolverInterface` has an
-abort flag and `interruptSolve()`, callable from another thread.
+abort flag and `interruptSolve()`, callable from another thread. While the
+calling thread is in C++, something has to check the hub's kill flag: a call
+back into Python from the dispatching thread now and then, or a read of the
+flag from C++.
 
 What C++ buys over the current Python spoke is (a) several solves at once on a
 rank without the GIL and (b) no Pyomo models on the spoke ranks. Persistence
@@ -173,7 +299,7 @@ to a candidate $\hat{x}$ (W off), the same pass evaluates that candidate: the
 work an xhat spoke does today in Pyomo. So the C++ could serve both bounds,
 with the pass's change to the subproblems as its input. Section 7.
 
-### 3.5 Question 1a: does the aphfw_cpp solver layer fit?
+### 3.6 Question 1a: does the aphfw_cpp solver layer fit?
 
 Mostly. `SolverInterface` (`solver_interfaces/solver_interface.hpp`) loads a
 scenario from MPS plus nonant JSON, takes W by `attach_W`, has
@@ -203,7 +329,7 @@ code is needed. Changes needed:
    change (setting the `Obj` attribute of the nonant columns would do), and
    `solve()` writes `numeric_debug.lp` / `model.ilp` to the working directory.
 
-### 3.6 Question 1b: does Gurobi keep anything between solves?
+### 3.7 Question 1b: does Gurobi keep anything between solves?
 
 The model object persists in the interface between passes, and a W change is
 an objective-only change. Checked with gurobipy (same library as the C++ API),
@@ -418,14 +544,15 @@ needs every spoke to work from the files too:
 
 - Lagrangian: the dispatcher of section 3.
 - xhat spokes: evaluating a candidate is a pass with the nonants fixed (end of
-  section 3.4), so the same C++ could do it.
+  section 3.5), so the same C++ could do it.
 
 ## 8. Questions for DLW
 
 Decided:
 
 - Capacity means both cores (K) and memory (M); section 3.2.
-- Static ownership first; section 3.3.
+- Full dispatch across ranks: any rank can solve any subproblem
+  (2026-12-16); section 3.3.
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
 - The box bound transfer is in phase 1; the LP-dual form is not; section 5.
 - No pipelining in phase 1: a pass is one W; section 5.
@@ -467,22 +594,41 @@ Open:
      and for W and prox terms), the tree node list and the probability. A
      dispatcher spoke could build the same skeleton from each JSON file, so
      `W_from_flat_list`, the communicators and the hub's W layout work
-     unchanged, and all N_r skeletons fit in memory even when M < N_r.
+     unchanged, and skeletons for all of a rank's home subproblems fit in
+     memory even when the rank holds only M models.
    - When the input is a model module, someone has to build each Pyomo model
      once to write its files. A spoke that builds, writes and drops one model
      at a time keeps its memory peak at one model (question 2). The hub
      builds the full models anyway, so it could write them instead.
 
-2. With M < N_r, does the spoke build every Pyomo model at startup at all?
-   Tied to question 1.
+2. When a rank holds fewer models than it has home subproblems, does the
+   spoke build every Pyomo model at startup at all? Tied to question 1.
+
+3. Clusters: is one compute node the right default? Section 3.3.
+
+4. Homes fixed to the hub's layout, with steals doing all the balancing
+   (proposed), or homes assigned from solve-time averages? Section 3.3.
+
+5. How strongly a rank should prefer its own held subproblems over a longer
+   unheld one in its cluster. Section 3.3.
+
+6. The early bound (section 5) now needs the bounds of subproblems solved on
+   other ranks before the pass ends: one more reduction of partial sums
+   mid-pass, at a time every rank agrees on. When to take it is open.
 
 ## 9. Things to measure before committing to details
 
-- Warm-start behavior (3.6) on an instance whose solves go past the root
+- Warm-start behavior (3.7) on an instance whose solves go past the root
   node, and Xpress on uc (cluster). Gurobi and CPLEX done on sslp and uc;
   Xpress on sslp.
-- Cost of reloading a model from MPS versus solving it, and how much of a
-  warm start survives a reload with the saved incumbent and basis. These
-  choose the held set (3.2).
+- Reading MPS files from the cluster's parallel filesystem with many ranks
+  reading at once, and from node-local storage (section 3.4). The local reads
+  are done (3.7).
+- Time to claim a subproblem (one `MPI_Compare_and_swap`) while the rank
+  hosting the flag is solving, with MPICH with and without
+  `MPICH_ASYNC_PROGRESS=1`, and with OpenMPI (section 3.3, issue #869).
+- How much steals shorten a pass compared with static ownership. This can be
+  simulated without MPI from per-solve times such as those of the sslp
+  and uc runs in section 3.7.
 - Quality of the box transfer (section 5) along a real PH run: transferred
   bound versus a fresh solve, iteration by iteration.
