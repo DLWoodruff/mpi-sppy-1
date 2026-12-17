@@ -163,11 +163,13 @@ problem, studied as self-scheduling and as work stealing:
 - **Work stealing.** Each process works from its own queue; one that runs out
   takes work from the queue of a randomly chosen victim (Blumofe and
   Leiserson, 1999). Dinan et al. ("Scalable work stealing", SC09) did this
-  with one-sided communication on thousands of cores; ADLB (Lusk, Pieper and
-  Butler, 2010) is an MPI library for the same task-pool model. Hierarchical
+  with one-sided communication (ARMCI) on up to 8,192 processors; ADLB
+  (Lusk, Pieper and Butler, 2010) is an MPI library for the same task-pool
+  model. Hierarchical
   variants steal inside a node before going to other nodes.
 - **Master-worker.** One process hands out all the work; Linderoth and Wright
-  (2003) ran stochastic decomposition this way on a computational grid. At
+  (2003) ran the L-shaped method and a trust-region method this way on a
+  computational grid (Condor). At
   10,000 ranks the master would see every claim.
 
 DLW's two starting ideas map onto these. Idea 1 (each rank picks its next
@@ -222,6 +224,27 @@ assigning homes longest-processing-time-first from the moving averages
 (Graham, 1969) instead of using the hub's layout. That moves records and
 models, and changes what each rank reads from the hub. Not proposed for
 phase 1; steals do the balancing.
+
+References for this section:
+
+- Blumofe, R. D. and Leiserson, C. E. Scheduling multithreaded computations
+  by work stealing. *J. ACM* 46(5):720-748, 1999. doi:10.1145/324133.324234
+- Dinan, J., Larkins, D. B., Sadayappan, P., Krishnamoorthy, S. and
+  Nieplocha, J. Scalable work stealing. *SC '09*, 2009.
+  doi:10.1145/1654059.1654113
+- Graham, R. L. Bounds on multiprocessing timing anomalies. *SIAM J. Appl.
+  Math.* 17(2):416-429, 1969. doi:10.1137/0117039
+- Hummel, S. F., Schonberg, E. and Flynn, L. E. Factoring: a method for
+  scheduling parallel loops. *Commun. ACM* 35(8):90-101, 1992.
+  doi:10.1145/135226.135232
+- Linderoth, J. and Wright, S. Decomposition algorithms for stochastic
+  programming on a computational grid. *Comput. Optim. Appl.* 24:207-250,
+  2003. doi:10.1023/A:1021858008222
+- Lusk, E., Pieper, S. C. and Butler, R. More scalability, less pain.
+  *SciDAC Review* 17:30, 2010.
+- Polychronopoulos, C. D. and Kuck, D. J. Guided self-scheduling: a practical
+  scheduling scheme for parallel supercomputers. *IEEE Trans. Comput.*
+  C-36(12):1425-1439, 1987. doi:10.1109/TC.1987.5009495
 
 ### 3.4 Where the data lives
 
