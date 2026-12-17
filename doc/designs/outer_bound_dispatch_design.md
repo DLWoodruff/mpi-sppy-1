@@ -488,6 +488,82 @@ One option also writes one row per pass, and another one row per solve
 per-solve rows are what the simulation in section 9 needs; at 80,000
 subproblems they are 80,000 rows per pass, so they are off by default.
 
+### 3.9 Simulated passes: the claim order (2026-12-17)
+
+A discrete-event simulation of passes, driven by measured solve times,
+compared orders in which a free worker slot claims work. Data: the
+Lagrangian re-solves of section 3.7, collected again (sslp_15_45_10, 10
+scenarios at 30 W from serial PH; uc, 5 scenarios at 10 W; Gurobi 12.0.2,
+one thread, gap 1e-4), each as a live model and as a reload from MPS with
+the previous solution as MIP start. They matched the earlier numbers: sslp
+0.14 s mean and 0.09 s median per solve; uc 0.73 s, MPS read 76 ms median.
+
+Setup: 10,000 ranks, 8 subproblems per rank, K = 4, all home models held,
+clusters of 32 ranks unless stated. Assumptions, all of which the results
+depend on:
+
+- Subproblem $j$ repeats the measured time sequence of a randomly chosen
+  scenario, times $e^{\sigma Z_j}$ with $Z_j$ standard normal and fixed for
+  the run. $\sigma = 0$ uses the measured times only; with 10 (sslp) or 5
+  (uc) scenarios behind 80,000 subproblems that is little spread.
+  $\sigma = 1$ is a sensitivity case, not a measurement: then one long
+  subproblem sets the pass time.
+- A held model solves in its measured live-model time. Any other solve costs
+  the measured MPS read plus the measured reload time, and a stolen file is
+  read as fast as a local one (the shared filesystem was not measured).
+- Claims and steals take no time. A slot that fails 3 random steals idles
+  until the pass ends.
+- Estimates are exponentially weighted with weight 0.3.
+
+Orders compared:
+
+- *static*: each rank solves only its own subproblems, longest first;
+- *longest-first*: the cluster's longest unclaimed subproblem (section 3.3
+  as written, held models only as a tie-breaker), then steals;
+- *owner-first*: a rank's own subproblems longest first, then the cluster's
+  longest, then steals (the usual work-stealing order);
+- *affinity*: longest-first, but a rank skips a subproblem whose home rank
+  has a free slot;
+- *reload-aware*: affinity, and a rank takes the cluster's subproblem $u$
+  over its own longest $h$ only if $\mu_u - \mu_h$ exceeds $u$'s reload
+  cost.
+
+Pass time divided by its lower bound (the larger of total solve time over
+all slots and the longest single solve), passes after the first:
+
+| case | static | longest-first | owner-first | affinity | reload-aware |
+|---|---|---|---|---|---|
+| sslp, measured | 1.98 | 1.10 | 1.33 | 1.20 | 1.20 |
+| uc, measured | 1.055 | 1.10 | 1.055 | 1.09 | 1.09 |
+| sslp, $\sigma = 1$ | 1.000 | 1.015 | 1.000 | 1.000 | 1.000 |
+| uc, $\sigma = 1$ | 1.000 | 1.062 | 1.000 | 1.000 | 1.000 |
+
+- Dispatch matters most when solve times vary and reloads are cheap: sslp
+  goes from 1.98 to 1.10. When times are even and a reload costs about 10%
+  of a solve (uc), static ownership is already at 1.055, and every order
+  that moves subproblems off their home rank loses 3 to 5%.
+- No order tested is best in every case. Longest-first loses up to 6%
+  (uc, $\sigma = 1$: the longest subproblem goes to a rank that must reload
+  it); affinity and reload-aware lose up to 9% (sslp, measured: 1.20
+  against 1.10); owner-first loses 21% on sslp.
+- The held-model rule of section 3.3 (one standard deviation of the
+  difference), added to longest-first: sslp 1.10 to 1.18 (worse), uc 1.10
+  to 1.08 (better). It does not use the reload cost, which is what decides
+  whether preferring a held model pays.
+- Cluster size, longest-first with steals, sslp measured: 1.48 with one rank
+  per cluster, 1.19 with 8, 1.10 with 32. Steals across clusters add
+  little once clusters are large: 1.111 without them and 1.096 with them at
+  32 ranks; 1.22 and 1.19 at 8.
+- The first pass has no estimates. Against total solve time over all
+  slots it took 1.53 to 1.58 on sslp and 1.08 to 1.16 on uc, depending on
+  the order.
+
+The claim time itself (section 9) was measured only on one machine:
+OpenMPI 5.0.11, 4 ranks on one node, shared-memory window. A claim took
+0.6 µs median whether the hosting rank waited in MPI, computed without MPI
+calls, or polled every 5 ms: no stall, as expected inside one node. The
+cluster runs across nodes are still to do.
+
 ## 4. Question 2: root-node cuts under a new W
 
 Write the subproblem as
@@ -702,11 +778,11 @@ Open: none at present.
   (3.7).
 - Time to claim a subproblem (one `MPI_Compare_and_swap`) while the rank
   hosting the flag is solving, with MPICH with and without
-  `MPICH_ASYNC_PROGRESS=1`, and with OpenMPI (section 3.3, issue #869).
-- How much steals shorten a pass compared with static ownership. This can be
-  simulated without MPI from per-solve times such as those of the sslp
-  and uc runs in section 3.7. The same simulation, with the reload times of
-  section 3.7, shows whether another multiple than one in the held-model
-  rule of section 3.3 would pay.
+  `MPICH_ASYNC_PROGRESS=1`, and with OpenMPI, across nodes (section 3.3,
+  issue #869). Inside one node with OpenMPI: no stall (section 3.9).
+- How much steals shorten a pass compared with static ownership: simulated,
+  section 3.9. Still to do: the same with solve times from a larger instance
+  with more scenarios, since the spread in the runs of section 3.9 came from
+  10 and 5 scenarios.
 - For phase II: quality of the box transfer (section 5) along a real PH
   run, transferred bound versus a fresh solve, iteration by iteration.
