@@ -810,6 +810,10 @@ mpisppy/cpp/
   the Codecov settings and `doc/src/aphfw.rst` change with the directory
   (section 10.10). The CI job `aphfw-highs` keeps its name, since job names
   are required checks.
+- **FW-APH's own dispatch is not changed.** `groupController`,
+  `spControllerBase` and the rest of `FWAPH/` keep their code, and FW-APH
+  does not use the new dispatcher. Its only changes are the move above and
+  the solver layer (section 10.6), where it keeps its current behavior.
 - **C++ dispatcher**, new, in `mpisppy/cpp/dispatch/`, a second pybind11
   module (`_dispatch`) of the same build.
 - **Solver layer**, shared, with the changes of section 3.6 (section 10.6).
@@ -1018,6 +1022,15 @@ The solver-layer changes of section 3.6, all in
 4. a timed gap rule as a C++ solver callback;
 5. a W-only objective update, and no `numeric_debug.lp` / `model.ilp`
    written to the working directory unless asked.
+
+Each change is new behavior that the dispatcher asks for; FW-APH keeps what
+it does today. A stopped MIP with no incumbent still throws unless the
+caller asks for its bound (item 1). The timed gap stop is a new outcome that
+FW-APH never sets up (items 2 and 4). A caller that supplies no environment
+gets one per subproblem, as now (item 3). The full objective rebuild stays,
+beside the W-only update, and the debug files are still written for FW-APH
+unless it asks otherwise (item 5). The FW-APH tests then show nothing
+changed for it.
 
 ### 10.7 Options and wiring
 
