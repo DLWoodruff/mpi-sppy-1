@@ -760,7 +760,8 @@ Decided:
 
 - All the statistics in section 3.8 are reported (2026-12-17).
 
-Open: none at present.
+Open: none for sections 1-9. Section 10.10 lists questions on the software
+design.
 
 ## 9. Things to measure before committing to details
 
@@ -781,3 +782,273 @@ Open: none at present.
   10 and 5 scenarios.
 - For phase II: quality of the box transfer (section 5) along a real PH
   run, transferred bound versus a fresh solve, iteration by iteration.
+
+## 10. Software design
+
+Draft, 2026-12-17. The interfaces and data layouts that an implementation
+plan needs. Each part proposes an answer; section 10.10 lists the parts that
+need a decision from DLW.
+
+### 10.1 Pieces and where they live
+
+- **C++ dispatcher**, new, in `mpisppy/aphfw_cpp/dispatch/`, built by the
+  same CMake project and `build.py` as FW-APH, as a second pybind11 module
+  (`_dispatch`). One build then selects the solver for both, and the CI job
+  `aphfw-highs` can build and test both.
+- **Solver layer**, shared: `mpisppy/aphfw_cpp/solver_interfaces/`, with the
+  changes of section 3.6 (section 10.6).
+- **Python spoke**, new: `mpisppy/cylinders/dispatch_lagrangian_bounder.py`,
+  class `DispatchLagrangianOuterBound(OuterBoundWSpoke)`.
+- **Wiring**: a `cfg_vanilla` factory, `Config` options, `generic_cylinders`
+  (writing the files, section 10.7) and `SPOKE_BUILD_ORDER` (section 10.7).
+
+The dispatch logic calls the solver through one function object, "solve
+subproblem *s* with these inputs and return the outcome". Tests (section
+10.8) replace it with a stand-in that sleeps for a given time. That lets
+the claims, steals and end of a pass be tested under `mpiexec` without a
+solver.
+
+### 10.2 Python and C++ interface
+
+```
+lib = _dispatch.Dispatcher()
+lib.init(comm,                # cylinder communicator (mpi4py), section 3.5
+         files_dir,           # MPS + JSON directory
+         node_local_dir,      # or None: read files_dir directly
+         home_names,          # this rank's home subproblems, in hub order
+         options)             # dict: K, M, cluster size, solver options, ...
+result = lib.run_pass(write_id,
+                      W,          # list of arrays, one per home subproblem
+                      lb, ub)     # nonant bounds, same layout
+# result: bound (reduced over the cylinder), complete (bool),
+#         killed (bool), number of failed solves
+lib.set_kill_check(callable, seconds)
+stats = lib.final_statistics()    # section 3.8, reduced over the cylinder
+lib.finalize()
+```
+
+- `run_pass` releases the GIL and returns after the pass's `MPI_Iallreduce`
+  completes, so every rank returns the same `result`.
+- W and the bounds are passed in each subproblem's JSON nonant order. The
+  Python skeleton (section 8) is built from the JSON files, so
+  `W_from_flat_list` already fills it in that order. The C++ then matches by
+  position, as for bundles (section 8).
+- Probabilities come from the JSON files, which the skeleton also reads, so
+  both sides agree.
+- For an APH hub, the projection of W onto $\sum_s p_s W_s = 0$ (section
+  2.2) stays in Python, before `run_pass`.
+- `init` checks that MPI provides at least `MPI_THREAD_FUNNELED`.
+  `mpisppy/MPI.py` asks mpi4py for `MPI_THREAD_MULTIPLE`; the check is for
+  MPIs that give less.
+
+Spoke `main`, in outline:
+
+```
+while not self.got_kill_signal():
+    if self.update_Ws():                  # new write_id, coherent (2.2)
+        self.receive_nonant_bounds()
+        r = lib.run_pass(...)
+        if r.complete and not r.killed and r.failed == 0:
+            self.send_bound(r.bound)
+```
+
+### 10.3 Kill signal
+
+`Spoke.got_kill_signal` reads the hub's shutdown word and then calls
+`allreduce_or` on the cylinder communicator. That is a collective, so
+Python cannot call it while the C++ is in a pass. Proposed:
+
+- The dispatching thread, which is the Python main thread inside
+  `run_pass`, calls back into Python every `seconds` (taking the GIL). The
+  callback only reads the shutdown word, with no collective. Under
+  `MPI_THREAD_FUNNELED` that is allowed, because the callback runs on the
+  same thread.
+- A rank that sees the word set raises the abort flag on its workers
+  (`interruptSolve()`, section 3.5), stops claiming and stealing, and enters
+  the end-of-pass reduction with a "killed" mark. The reduction carries the
+  mark with the partial sum.
+- The other ranks see the same word on their next check (the hub never
+  clears it), so the pass ends within about one check period plus the time
+  to interrupt a solve. Until then they may claim work that will be thrown
+  away. Correctness does not depend on when each rank notices.
+- A killed pass reports no bound. `main` then calls `got_kill_signal`, which
+  agrees, and exits as it does now.
+
+### 10.4 Windows and their layout
+
+All windows are made with `MPI_Win_allocate` once in `init`, and each rank
+holds `MPI_Win_lock_all` on them for the whole run. Every one-sided operation
+is followed by `MPI_Win_flush` to its target.
+
+**Startup table.** An `MPI_Allgather` gives every rank, for every
+subproblem: home rank, cluster, offsets into the home rank's windows,
+nonant count, variable count. At 80,000 subproblems that is a few MB per
+rank. A rank reads each home subproblem's MPS file once at startup to learn
+its variable count.
+
+**Claim window** (hosted by one rank per cluster): a counter (int64) and the
+cluster's subproblems in claim order (int64 each). This replaces the
+per-subproblem flags of section 3.3 with the self-scheduling counter
+described there:
+
+- A claim is `MPI_Fetch_and_op` (add 1) on the counter. A result *i* below
+  the cluster's count is a successful claim of entry *i* of the order,
+  read with `MPI_Get` (or locally). Any other result is a failed claim. A
+  thief does the same on another cluster's counter.
+- Every entry goes to exactly one claimer. Failed claims push the counter
+  past the end and do no harm. The longest-first order of section 3.3 is the
+  order of the list, so a claim takes one atomic operation instead of a scan
+  of flags.
+
+**W window** (each rank, for its home subproblems): W, lower and upper
+bounds, $3n_s$ doubles per subproblem. A thief reads them with `MPI_Get`.
+
+**Record window** (each rank, for its home subproblems), fixed size per
+subproblem:
+
+| field | size |
+|---|---|
+| incumbents kept, valid count, write position | 2 int64 + `I` × variable count doubles |
+| last bound and its `write_id` | 1 double, 1 int64 |
+| moving mean of solve time, solve count | 1 double, 1 int64 |
+
+`I`, the number of incumbents kept, is an option (section 3.2: CPLEX gains
+from several). For uc with `I` = 3 and 8 subproblems per rank, that is
+8 × 3 × 438 KB, about 10.5 MB per rank.
+
+**No locks.** During a pass only the claimer of a subproblem touches its
+record (the claim is exclusive), and it writes and flushes before entering
+the reduction. Records are read for the claim order only at the start of the
+next pass, after the collective below.
+
+**Pass start**, in this order on each rank:
+
+1. Copy W and the bounds of its home subproblems into its W window.
+2. `MPI_Gather` on the cluster communicator of the home subproblems' moving
+   means to the cluster's host, which sorts them, writes the order list and
+   resets the counter to zero.
+3. `MPI_Barrier` on the cylinder communicator.
+
+No claim or steal can start before every rank has finished steps 1 and 2.
+That is the only collective a pass adds, apart from the final reduction.
+
+### 10.5 Threads inside a rank
+
+- One dispatching thread (the caller of `run_pass`) makes every MPI call:
+  claims, steals, gets, puts, flushes, the reduction, and the polling of
+  section 3.3 while it waits on its workers.
+- K worker threads solve. Each one takes a job from the dispatching thread
+  (subproblem, W, bounds, incumbents) and returns the outcome (bound,
+  incumbent, termination, time). Workers never call MPI.
+- Models: the M − K held models of section 3.2 and K streaming slots. A
+  claimed subproblem that is not held is loaded into a free slot, from
+  node-local storage or (if stolen) from `files_dir`.
+- When `MPISPPY_MPI_PROGRESS_THREAD=1` (PR #959), that helper thread also
+  calls MPI. It needs `MPI_THREAD_MULTIPLE` anyway, so it does not weaken the
+  FUNNELED argument for the dispatcher.
+
+### 10.6 Solves that give no bound
+
+A subproblem's bound is accepted by its **termination condition**, never by
+the value the solver returns, since solvers differ on what they report after
+a bad solve:
+
+| termination | bound used |
+|---|---|
+| optimal within gap | best bound |
+| stopped: time limit, timed gap rule, node limit | best bound if the solver reports one, with or without an incumbent (section 3.6, item 1) |
+| interrupted by the kill signal | none; the pass is killed (section 10.3) |
+| infeasible, unbounded, numerical error, solver error | none: a failed solve |
+
+A failed solve is counted (section 3.8) and reported by name. The pass still
+runs to its end, so the other ranks are not left waiting, but it sends no
+bound. The run continues, and the next pass tries the subproblem again.
+A Lagrangian subproblem that is truly infeasible makes the whole problem
+infeasible. Phase 1 does not try to prove that; it reports it as a failure.
+
+Maximization: the skeleton's objective sense is passed to `init`. The sum
+of best bounds is then an upper bound, and nothing else changes.
+
+The solver-layer changes of section 3.6, all in
+`solver_interfaces/`, each covered by the existing FW-APH tests:
+
+1. accept a stopped MIP with no incumbent, returning its best bound and a
+   termination code instead of throwing;
+2. tell an interrupt by the abort flag from a stop by the timed gap rule;
+3. let the caller supply the solver environment (Gurobi `GRBenv`, CPLEX
+   `CPXENVptr`), section 10.10;
+4. a timed gap rule as a C++ solver callback;
+5. a W-only objective update, and no `numeric_debug.lp` / `model.ilp`
+   written to the working directory unless asked.
+
+### 10.7 Options and wiring
+
+- One `Config` method, `dispatch_lagrangian_args()`, with an option prefix
+  (section 10.10): the flag that turns the spoke on, K, M, cluster size, `I`,
+  node-local directory, files directory, kill-check period, the per-pass and
+  per-solve CSV files of section 3.8. The existing `--lagrangian-*` mipgap
+  and solver options apply unchanged.
+- The moving-mean weight is a named constant in the C++, documented, not an
+  option (section 3.2 left it to the implementation).
+- `cfg_vanilla.dispatch_lagrangian_spoke(...)` builds the spoke dict.
+- `generic_cylinders`: the routine of section 8 that decides whether the hub
+  writes the files. If the input is Pyomo and the spoke is on, the hub
+  writes them with `write_scenario_files`, then a barrier on the global
+  communicator. When the user gave no directory, files go to a new
+  directory under the working directory, removed at the end of the run
+  (section 10.10).
+- `SPOKE_BUILD_ORDER` and `SPOKE_FLAGS` (OOTB) gain the new flag, which
+  `test_out_of_the_box.py` already requires. OOTB does not turn the spoke on
+  by itself in phase 1.
+- The `_dispatch` module is built for one solver. The spoke checks at
+  construction that it matches `--solver-name` (ignoring `_persistent`) and
+  stops with a message if not.
+
+### 10.8 Tests
+
+- **C++, no solver** (`ctest`, under `mpiexec -np 4`): the stand-in solve
+  of section 10.1 with given times. Checks that every subproblem is solved
+  exactly once per pass, over many passes, with cluster sizes 1, 2 and 4;
+  that steals happen when one cluster's work is longer; and that a kill
+  mid-pass ends every rank's `run_pass` with `killed`.
+- **C++ with HiGHS**: the solver-layer changes of section 10.6, on the
+  existing small test problems.
+- **Python, end to end** (`mpiexec`, a hub plus the spoke): farmer with
+  integers and a small sslp. At the same W, the dispatch spoke's bound
+  equals `LagrangianOuterBound`'s to within the MIP gap. Cases: M ≥ homes,
+  M < homes (reloads), cluster size 1 (steals), bundles.
+- CI: in the `aphfw-highs` job (the only one with a solver C API). The new
+  test files go in their own file, registered in the workflow and in
+  `run_coverage.bash`; no skipped tests.
+- Gurobi, CPLEX and Xpress locally; runs across nodes, and the
+  measurements of section 9, on the cluster.
+
+### 10.9 Checkpointing
+
+Phase 1 does not save records. A resumed run starts the spoke with no
+estimates, as a first pass (section 3.9 gives its cost). The new options go
+in `NON_STRUCTURAL_CFG_KEYS`, so a resume may add or drop the spoke, as it
+may for the certified outer bound (PR #838).
+
+### 10.10 Questions for DLW
+
+1. **Claim counter instead of claim flags** (section 10.4). Same guarantee,
+   one atomic operation per claim, and the order list replaces a scan.
+   Section 3.3 would be updated to match.
+2. **Where the C++ lives**: `mpisppy/aphfw_cpp/dispatch/` in the FW-APH
+   build (proposed), or a separate directory and build. The first shares the
+   solver selection and the CI job; the directory name then covers more than
+   FW-APH.
+3. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
+   allow two solves at once in one environment. Either one environment per
+   held model plus one per streaming slot (simple; under token-server
+   licenses each environment may check out a license), or K environments
+   with held models assigned to them, which constrains which jobs can run
+   together and works against longest-first.
+4. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
+   gap only?
+5. **Option prefix**: `dispatch_` or `lagrangian_dispatch_` (FW-APH uses
+   `aphfw_`).
+6. **Default files directory** when the user gives none (section 10.7):
+   a new directory under the working directory, removed at the end of the
+   run, or require the option.
