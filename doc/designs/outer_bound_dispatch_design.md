@@ -227,7 +227,7 @@ phase 1; steals do the balancing.
 
 | data | changes | kept in |
 |---|---|---|
-| MPS and nonant JSON files | never (written once) | the shared filesystem, one flat directory as `write_scenario_files` writes it, opened by name and never listed; a cluster may copy its subproblems' files to node-local storage at startup |
+| MPS and nonant JSON files | never (written once) | written to the shared filesystem, one flat directory as `write_scenario_files` writes it; at startup each cluster copies its own subproblems' files to node-local storage and reads only from there after that |
 | the pass's W and nonant bounds for a subproblem | every pass | memory of the home rank, in a window; a thief reads them with `MPI_Get` |
 | the record (incumbents, last bound and its W, moving average of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
 | live solver models | - | the rank that holds them |
@@ -260,9 +260,26 @@ Those reads were from a local disk; whether the file was in the page cache
 was not recorded. Not measured: reads from a parallel filesystem while many
 ranks read at once. If every uc solve reloaded from the shared filesystem,
 each solve slot would read 35 MB per 0.75 s, about 47 MB/s, and 4 slots on
-each of 10,000 ranks would need 1.9 TB/s. So reloads have to be the
-exception (steals, and home subproblems outside the held set), which is how
-the scheme above works, or come from node-local storage.
+each of 10,000 ranks would need 1.9 TB/s. So on a supercomputer, reloads
+come from node-local storage: the shared filesystem is read once, at
+startup, when each cluster copies its own files (8 subproblems at 35 MB is
+280 MB per rank for uc). That covers every reload inside a cluster: the held
+set, the subproblems streamed through the other slots, and claims between
+ranks of a node.
+
+A steal across clusters needs a file the thief's node did not copy. Three
+ways to get it:
+
+- read it from the shared filesystem; steals are a small share of all
+  solves, so the load is that share of the 1.9 TB/s above;
+- have the home cluster send the file's bytes over MPI, so the interconnect
+  carries it instead of the filesystem;
+- give each cluster a few buddy clusters, copy their files too at startup,
+  and steal only from buddies; node storage grows by one cluster's files per
+  buddy, and random victim choice is limited to the buddies.
+
+Node-local storage may be a disk or, on nodes without one, a RAM filesystem
+(`/dev/shm`), which takes memory away from the M held models.
 
 ### 3.5 Python and C++ split
 
@@ -616,14 +633,19 @@ Open:
    other ranks before the pass ends: one more reduction of partial sums
    mid-pass, at a time every rank agrees on. When to take it is open.
 
+7. Where a thief gets the file of a subproblem stolen from another cluster:
+   the shared filesystem, MPI from the home cluster, or buddy clusters.
+   Section 3.4.
+
 ## 9. Things to measure before committing to details
 
 - Warm-start behavior (3.7) on an instance whose solves go past the root
   node, and Xpress on uc (cluster). Gurobi and CPLEX done on sslp and uc;
   Xpress on sslp.
-- Reading MPS files from the cluster's parallel filesystem with many ranks
-  reading at once, and from node-local storage (section 3.4). The local reads
-  are done (3.7).
+- Reading MPS files from node-local storage on the cluster (disk and
+  `/dev/shm`), and the startup copy from the parallel filesystem with all
+  nodes copying at once (section 3.4). The reads on one machine are done
+  (3.7).
 - Time to claim a subproblem (one `MPI_Compare_and_swap`) while the rank
   hosting the flag is solving, with MPICH with and without
   `MPICH_ASYNC_PROGRESS=1`, and with OpenMPI (section 3.3, issue #869).
