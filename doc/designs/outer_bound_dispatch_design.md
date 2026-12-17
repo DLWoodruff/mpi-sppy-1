@@ -22,7 +22,7 @@ rank. We want a spoke where:
 - all ranks solve for the same W, and keep dispatching until every subproblem
   has a bound at that W, then report one bound;
 - hub iterations that arrive while a pass is running are skipped (they get no
-  bound of their own; see section 5 for a cheap bound for them);
+  bound of their own; section 5 gives a cheap bound for them, in phase II);
 - the same code runs on one rank and on up to about 10,000.
 
 The case DLW has in mind: 2 to 4 simultaneous solves on a rank, and about
@@ -117,12 +117,13 @@ the next pass cannot overwrite it, and other ranks can read it from there
 
 ### 3.2 Within a rank
 
-A rank's capacity is limited by both cores and memory, so there are two
+A rank's capacity is limited by both cores and memory, and there are two
 parameters:
 
 - **K**, simultaneous solves on a rank (worker threads). With solver threads
   per solve, K times that is the core budget; it has to fit under
-  `--max-solver-threads`.
+  `--max-solver-threads`. Memory limits K too: each running solve needs
+  memory beyond its model, for its search tree and cuts.
 - **M**, models held in memory on a rank, K ≤ M.
 
 A rank holds models for at most M of its home subproblems. Any other
@@ -132,8 +133,10 @@ cold start, every subproblem has a small *record*, kept by its home rank
 (section 3.4):
 
 - the last incumbent, or the last few: CPLEX gains from several (section 3.7);
-- the last bound, with the W it was for (section 5);
-- a moving average of its solve time, for the dispatch order (section 3.3).
+- the last bound, with the W it was for (for section 5, in phase II);
+- an exponentially weighted moving mean and variance of its solve time, with
+  one weight for both (its value is left to the implementation), for the
+  dispatch order (section 3.3).
 
 On sslp and uc the incumbent is all a live Gurobi model gains over a reloaded
 one (section 3.7), so no basis is kept.
@@ -197,9 +200,15 @@ Proposed:
   tried; the order is a policy.
 - **Order inside a cluster.** A free worker slot claims the cluster's
   unclaimed subproblem with the longest expected solve time (the moving
-  average in its record), so the slow ones do not form the tail. A rank tries
-  its own held subproblems ahead of others of similar expected time, to keep
-  its live models in use.
+  mean in its record), so the slow ones do not form the tail, with one
+  exception for held models. Let $u$ be the cluster's longest unclaimed
+  subproblem and $h$ the rank's longest unclaimed held one, with moving
+  means $\mu$ and standard deviations $\sigma$. The rank takes $h$ if
+  $\mu_u - \mu_h \le \sqrt{\sigma_u^2 + \sigma_h^2}$: within one standard
+  deviation of the difference, the estimates cannot order the two, so
+  keeping a live model in use costs nothing on average. The multiple is
+  fixed at one. A subproblem's $\sigma$ counts as 0 until it has two solve
+  times, so the first passes are plain longest-first.
 - **Steals across clusters.** When a cluster has nothing left to claim, its
   ranks try other clusters, chosen at random, with the same atomic claim. A
   thief reads the subproblem's W and record from the home rank, loads the
@@ -220,10 +229,10 @@ Proposed:
   calls MPI (`MPI_Win_flush` or a test) while it waits on its workers.
 
 A cluster could also take subproblems from other clusters in advance, by
-assigning homes longest-processing-time-first from the moving averages
+assigning homes longest-processing-time-first from the moving means
 (Graham, 1969) instead of using the hub's layout. That moves records and
-models, and changes what each rank reads from the hub. Not proposed for
-phase 1; steals do the balancing.
+models, and changes what each rank reads from the hub. Not done: homes stay
+fixed and steals do the balancing (section 8).
 
 References for this section:
 
@@ -252,7 +261,7 @@ References for this section:
 |---|---|---|
 | MPS and nonant JSON files | never (written once) | written to the shared filesystem, one flat directory as `write_scenario_files` writes it; at startup each cluster copies its own subproblems' files to node-local storage and reads only from there after that |
 | the pass's W and nonant bounds for a subproblem | every pass | memory of the home rank, in a window; a thief reads them with `MPI_Get` |
-| the record (incumbents, last bound and its W, moving average of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
+| the record (incumbents, last bound and its W, moving mean and variance of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
 | live solver models | - | the rank that holds them |
 
 Why a thief has to read W from the home rank: no rank can hold every
@@ -290,16 +299,14 @@ startup, when each cluster copies its own files (8 subproblems at 35 MB is
 set, the subproblems streamed through the other slots, and claims between
 ranks of a node.
 
-A steal across clusters needs a file the thief's node did not copy. Three
-ways to get it:
-
-- read it from the shared filesystem; steals are a small share of all
-  solves, so the load is that share of the 1.9 TB/s above;
-- have the home cluster send the file's bytes over MPI, so the interconnect
-  carries it instead of the filesystem;
-- give each cluster a few buddy clusters, copy their files too at startup,
-  and steal only from buddies; node storage grows by one cluster's files per
-  buddy, and random victim choice is limited to the buddies.
+A steal across clusters needs a file the thief's node did not copy. The
+thief reads it from the shared filesystem. Steals are a small share of all
+solves, so the load is that share of the 1.9 TB/s above, and the end-of-run
+statistics (section 3.8) count them. If the cluster runs show filesystem
+load, the home cluster could send the file's bytes over MPI instead. Giving
+each cluster buddy clusters whose files it also copies was considered and
+dropped: node storage grows by one cluster's files per buddy, and steals
+are limited to the buddies.
 
 Node-local storage may be a disk or, on nodes without one, a RAM filesystem
 (`/dev/shm`), which takes memory away from the M held models.
@@ -331,8 +338,7 @@ its gurobipy models between passes.
 
 Nonant ordering: the hub's flat W list must be mapped to the nonant order in
 each subproblem's JSON file. `mpisppy/opt/aphfw.py` already does this for
-FW-APH. For bundles, the files have to be written per bundle (whoever writes
-them; see section 8).
+FW-APH. For bundles, the files are written per bundle (section 8).
 
 A pass need not change W. If it instead sets each subproblem's nonant bounds
 to a candidate $\hat{x}$ (W off), the same pass evaluates that candidate: the
@@ -460,6 +466,28 @@ So the conclusion for section 3.2 holds for CPLEX with one change: saving
 only the last incumbent loses CPLEX's pool of earlier ones, which mattered on
 sslp. The per-subproblem record could keep the last few incumbents.
 
+### 3.8 Statistics reported at the end of a run
+
+Decided (section 8). Each rank keeps counters and summed
+times in the C++ (no MPI during the pass for these). At the end of the run
+they are reduced over the cylinder (sum, and min and max over ranks) and
+printed once by the spoke's rank 0.
+
+| group | statistic |
+|---|---|
+| passes | passes completed; hub W values skipped; pass wall time (min, mean, max) |
+| balance | worker utilization: total solve time / (K × ranks × total pass time); tail per pass, from the first rank finding nothing to claim to the end of the pass (mean, max) |
+| steals | attempts and successes; a success is a stolen file read from the shared filesystem: count, bytes and read time |
+| models | solves on a held model; reloads from node-local storage (count, read time); times the held-model rule (section 3.3) chose $h$ over $u$ |
+| solves | by outcome: finished to gap; stopped with an incumbent; stopped with none (bound only); interrupted by the kill signal; failed |
+| startup | time the hub spent writing files, if it wrote them; time and bytes to copy files to node-local storage |
+| MPI | time per claim (one `MPI_Compare_and_swap`), mean and max: long claims are the stall of issue #869 |
+
+One option also writes one row per pass, and another one row per solve
+(subproblem, pass, rank, solve time, held or reloaded or stolen). The
+per-solve rows are what the simulation in section 9 needs; at 80,000
+subproblems they are 80,000 rows per pass, so they are off by default.
+
 ## 4. Question 2: root-node cuts under a new W
 
 Write the subproblem as
@@ -509,8 +537,10 @@ bound tightening from the hub (it shrinks the feasible set).
 
 ## 5. Bound transfer between W values
 
-Phase 1 (decided): the box transfer below, and only that. The LP-dual form
-after it needs a root LP we solve ourselves, so it waits on section 4.
+Phase II (decided 2026-12-17): the box transfer below and its two uses,
+bounds for skipped hub iterations and mixed passes. Phase 1 reports a bound
+only when a pass ends. The LP-dual form after the box transfer needs a root
+LP we solve ourselves, so it waits on section 4.
 
 This is what makes skipped hub iterations, and partial passes, cheap to bound.
 
@@ -525,7 +555,7 @@ L_s(W') \ \ge\ \underline{L}_s(W) + \sum_{i \in N}
 $$
 
 It needs finite nonant bounds (binary nonants are fine) and no solve. Its
-quality falls with $\|W' - W\|$ and with the width of the bounds.
+quality degrades with $\|W' - W\|$ and with the width of the bounds.
 
 A tighter version uses a dual solution $y$ of the root LP (with any cuts of
 section 4) at $W$: with reduced costs $d(W') = c + W' - A^\top y$, the bound is
@@ -542,9 +572,19 @@ Uses:
   $W'$ with subproblems still only solved at an older $W$, each term
   transferred to $W'$. Every term is a lower bound on $L_s(W'_s)$, so the sum
   is valid when $\sum_s p_s W'_s = 0$. This allows a bound to be reported
-  before the pass ends; that early bound is in phase 1 (decided). It would also let idle workers start the next W on
-  finished subproblems (pipelining); that is not in phase 1 (decided): in
-  phase 1 a pass is one W, and workers wait for the next pass.
+  before the pass ends (the early bound). It would also let idle workers
+  start the next W on finished subproblems (pipelining); that is not in
+  phase 1 (decided): in phase 1 a pass is one W, and workers wait for the
+  next pass.
+
+Notes for phase II. With dispatch across ranks, a subproblem may have been
+solved by a rank other than its home, so the early bound would be summed by
+home rank: each home rank contributes one term per home subproblem, the bound
+at $W'$ if any rank has solved it there (a thief writes it into the home
+record), otherwise its last bound transferred to $W'$. Nothing is counted
+twice. Each rank would start non-blocking reduction number $k$ when its own
+clock passes the pass start plus $k\Delta$, with $\Delta$ an option; no rank
+waits for it, and it completes when the last rank arrives.
 
 ## 6. Looking ahead: sampled bounds (MRP)
 
@@ -561,7 +601,7 @@ question; W = 0 gives the wait-and-see bound.)
 ## 7. Looking ahead: runs without Pyomo models
 
 Today every cylinder builds a full Pyomo model for every subproblem
-(question 1 in section 8). Because the C++ reads MPS/JSON files, a run whose
+(section 8 says when the hub writes the files instead). Because the C++ reads MPS/JSON files, a run whose
 input is a file directory (`--mps-files-directory`) need not.
 
 **The FW-APH hub.** What `mpisppy/opt/aphfw.py` does with its Pyomo models,
@@ -594,7 +634,9 @@ Decided:
 - Full dispatch across ranks: any rank can solve any subproblem
   (2026-12-16); section 3.3.
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
-- The box bound transfer is in phase 1; the LP-dual form is not; section 5.
+- The box bound transfer, the early bound and mixed passes are in phase II
+  (2026-12-17); phase 1 reports a bound only when a pass ends. The LP-dual
+  form waits on section 4. Section 5.
 - No pipelining in phase 1: a pass is one W; section 5.
 - Bundle files (tried 2026-12-10, farmer with integers, 6 scenarios, 3 per
   bundle). `write_scenario_files` writes one MPS/JSON set per bundle; the
@@ -608,57 +650,46 @@ Decided:
   because `write_scenario_lp_mps_files_only` does not forward
   `turn_off_names_check` (the bundle-pickling path does). The test ran with
   that option injected. Fixed by PR #979, merged 2026-12-10 (cc1d0783).
-- The early bound (reported before a pass ends, by box transfer for the
-  subproblems not yet solved at the pass's W) is in phase 1; section 5.
+- Who writes the MPS/JSON files (2026-12-17). A routine run while the
+  command line is processed tells the hub whether it has anything to do:
+  - The input is already MPS+JSON (`--mps-files-directory`): its location is
+    passed to the C++ bound spoke and nothing is written.
+  - The input is a Pyomo model (a model module, SMPS, pickled scenarios or
+    bundles) and the C++ bound spoke is requested: the hub writes the files,
+    one set per bundle when the run bundles (works since PR #979), into the
+    `--write-scenario-lp-mps-files-dir` directory if the user gave one.
+    Where they go when the user gave none is an implementation detail.
 
-Open:
+  Today `--write-scenario-lp-mps-files-dir` is a mode that writes the files
+  and stops (`write_scenario_lp_mps_files_only`), and `_do_decomp` refuses
+  it, so writing them during a run is new. The spoke reads no file until the
+  hub has written them all (a barrier on the global communicator during
+  setup).
+- The C++ bound spoke never builds full Pyomo models. It builds a skeleton
+  per home subproblem from the JSON files, as the agnostic driver
+  (`mpisppy/agnostic/agnostic.py`) does for AMPL, GAMS and gurobipy guests:
+  the nonant `Var`s, a zero objective (for the sense, and for W and prox
+  terms), the tree node list and the probability. So `W_from_flat_list`, the
+  communicators and the hub's W layout work unchanged.
+- A cluster defaults to the ranks on one compute node, with an option to
+  set its size (2026-12-17); section 3.3. One rank per cluster gives plain
+  work stealing, and all ranks in one cluster gives plain self-scheduling.
+- Homes stay fixed to the hub's layout, and steals do all the balancing
+  (2026-12-17); section 3.3. Homes assigned from solve-time averages are
+  revisited only if the simulation in section 9 shows steals fall short.
+- Inside a cluster the order is longest-expected-first; a rank takes its
+  longest held subproblem instead when the two means differ by at most one
+  standard deviation of their difference, a fixed multiple (2026-12-17);
+  section 3.3. Solve times are kept as exponentially weighted moving mean
+  and variance.
 
-1. Who writes the MPS/JSON files: the spoke from its Pyomo models (it then
-   drops them), or a separate step before the run? Kept open on purpose.
-   Notes (2026-12-10, no decision):
-   - Today `generic_cylinders` always builds a full Pyomo model for every
-     subproblem on every cylinder: each input path goes through a
-     `scenario_creator` that returns a Pyomo `ConcreteModel` (a model module;
-     `--mps-files-directory`, via `mps_reader.read_mps_and_create_pyomo_model`;
-     `--smps-dir`; unpickled scenarios or bundles). The FW-APH hub also builds
-     them, then writes its MPS files from them.
-   - `--mps-files-directory` reads the same `{name}.mps` + `{name}_nonants.json`
-     (+ optional `_rho.csv`) set that `--write-scenario-lp-mps-files-dir`
-     writes and the dispatcher would read. When the user's input is that
-     directory, nobody has to write files; the dispatcher can read the
-     input.
-   - The agnostic driver (`mpisppy/agnostic/agnostic.py`, not
-     `generic_cylinders`) shows that the cylinder machinery does not need the
-     full model: for an AMPL, GAMS or gurobipy guest it builds a skeleton
-     Pyomo model with only the nonant `Var`s, a zero objective (for the sense,
-     and for W and prox terms), the tree node list and the probability. A
-     dispatcher spoke could build the same skeleton from each JSON file, so
-     `W_from_flat_list`, the communicators and the hub's W layout work
-     unchanged, and skeletons for all of a rank's home subproblems fit in
-     memory even when the rank holds only M models.
-   - When the input is a model module, someone has to build each Pyomo model
-     once to write its files. A spoke that builds, writes and drops one model
-     at a time keeps its memory peak at one model (question 2). The hub
-     builds the full models anyway, so it could write them instead.
+- A rank that steals a subproblem from another cluster reads its file from
+  the shared filesystem (2026-12-17); section 3.4. Sending it over MPI is
+  added only if cluster runs show filesystem load; no buddy clusters.
 
-2. When a rank holds fewer models than it has home subproblems, does the
-   spoke build every Pyomo model at startup at all? Tied to question 1.
+- All the statistics in section 3.8 are reported (2026-12-17).
 
-3. Clusters: is one compute node the right default? Section 3.3.
-
-4. Homes fixed to the hub's layout, with steals doing all the balancing
-   (proposed), or homes assigned from solve-time averages? Section 3.3.
-
-5. How strongly a rank should prefer its own held subproblems over a longer
-   unheld one in its cluster. Section 3.3.
-
-6. The early bound (section 5) now needs the bounds of subproblems solved on
-   other ranks before the pass ends: one more reduction of partial sums
-   mid-pass, at a time every rank agrees on. When to take it is open.
-
-7. Where a thief gets the file of a subproblem stolen from another cluster:
-   the shared filesystem, MPI from the home cluster, or buddy clusters.
-   Section 3.4.
+Open: none at present.
 
 ## 9. Things to measure before committing to details
 
@@ -674,6 +705,8 @@ Open:
   `MPICH_ASYNC_PROGRESS=1`, and with OpenMPI (section 3.3, issue #869).
 - How much steals shorten a pass compared with static ownership. This can be
   simulated without MPI from per-solve times such as those of the sslp
-  and uc runs in section 3.7.
-- Quality of the box transfer (section 5) along a real PH run: transferred
-  bound versus a fresh solve, iteration by iteration.
+  and uc runs in section 3.7. The same simulation, with the reload times of
+  section 3.7, shows whether another multiple than one in the held-model
+  rule of section 3.3 would pay.
+- For phase II: quality of the box transfer (section 5) along a real PH
+  run, transferred bound versus a fresh solve, iteration by iteration.
