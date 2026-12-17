@@ -791,16 +791,46 @@ need a decision from DLW.
 
 ### 10.1 Pieces and where they live
 
-- **C++ dispatcher**, new, in `mpisppy/aphfw_cpp/dispatch/`, built by the
-  same CMake project and `build.py` as FW-APH, as a second pybind11 module
-  (`_dispatch`). One build then selects the solver for both, and the CI job
-  `aphfw-highs` can build and test both.
-- **Solver layer**, shared: `mpisppy/aphfw_cpp/solver_interfaces/`, with the
-  changes of section 3.6 (section 10.6).
+The dispatcher is not part of FW-APH, and a C++ inner bounder (an xhat
+evaluation is a pass with the nonants fixed, section 3.5) will need the same
+dispatch. So the C++ moves to a directory that names neither:
+
+```
+mpisppy/cpp/
+  CMakeLists.txt, pyproject.toml, build.py   one build, one solver choice
+  solver_interfaces/                          shared; now in aphfw_cpp
+  aphfw/                                      FW-APH: today's FWAPH/, its
+                                              bindings and tests
+  dispatch/                                   the pass dispatcher (new)
+```
+
+- **The move** is its own pull request, before any dispatcher code: files
+  move, nothing else changes. FW-APH keeps its `aphfw_` options and its
+  module name. Its build command and the paths in CI, `run_coverage.bash`,
+  the Codecov settings and `doc/src/aphfw.rst` change with the directory
+  (section 10.10). The CI job `aphfw-highs` keeps its name, since job names
+  are required checks.
+- **C++ dispatcher**, new, in `mpisppy/cpp/dispatch/`, a second pybind11
+  module (`_dispatch`) of the same build.
+- **Solver layer**, shared, with the changes of section 3.6 (section 10.6).
 - **Python spoke**, new: `mpisppy/cylinders/dispatch_lagrangian_bounder.py`,
   class `DispatchLagrangianOuterBound(OuterBoundWSpoke)`.
 - **Wiring**: a `cfg_vanilla` factory, `Config` options, `generic_cylinders`
   (writing the files, section 10.7) and `SPOKE_BUILD_ORDER` (section 10.7).
+
+**Pass kinds.** The dispatcher knows nothing about Lagrangian bounds. Claims,
+steals, windows, threads, the kill signal and the statistics are the same
+for any pass; a *pass kind* supplies the rest:
+
+| | Lagrangian bound (phase 1) | xhat evaluation (later) |
+|---|---|---|
+| what a pass sets on each subproblem | W, W on, nonant bounds | nonant bounds fixed to $\hat{x}$, W off |
+| what a solve contributes | best bound | objective of the incumbent |
+| a stopped MIP with no incumbent | its best bound counts | nothing: a failed solve |
+| an infeasible subproblem | a failed solve | a result: $\hat{x}$ is infeasible |
+
+A record (section 10.4) is kept for each pass kind, since a subproblem's
+solve times and incumbents differ between them.
 
 The dispatch logic calls the solver through one function object, "solve
 subproblem *s* with these inputs and return the outcome". Tests (section
@@ -817,10 +847,12 @@ lib.init(comm,                # cylinder communicator (mpi4py), section 3.5
          node_local_dir,      # or None: read files_dir directly
          home_names,          # this rank's home subproblems, in hub order
          options)             # dict: K, M, cluster size, solver options, ...
-result = lib.run_pass(write_id,
-                      W,          # list of arrays, one per home subproblem
+result = lib.run_pass(kind,       # pass kind, section 10.1
+                      write_id,
+                      W,          # list of arrays, one per home subproblem;
+                                  #   None for a kind with W off
                       lb, ub)     # nonant bounds, same layout
-# result: bound (reduced over the cylinder), complete (bool),
+# result: value (reduced over the cylinder), complete (bool),
 #         killed (bool), number of failed solves
 lib.set_kill_check(callable, seconds)
 stats = lib.final_statistics()    # section 3.8, reduced over the cylinder
@@ -847,9 +879,9 @@ Spoke `main`, in outline:
 while not self.got_kill_signal():
     if self.update_Ws():                  # new write_id, coherent (2.2)
         self.receive_nonant_bounds()
-        r = lib.run_pass(...)
+        r = lib.run_pass(LAGRANGIAN, ...)
         if r.complete and not r.killed and r.failed == 0:
-            self.send_bound(r.bound)
+            self.send_bound(r.value)
 ```
 
 ### 10.3 Kill signal
@@ -900,21 +932,22 @@ described there:
   order of the list, so a claim takes one atomic operation instead of a scan
   of flags.
 
-**W window** (each rank, for its home subproblems): W, lower and upper
-bounds, $3n_s$ doubles per subproblem. A thief reads them with `MPI_Get`.
+**Pass-input window** (each rank, for its home subproblems): W, lower and
+upper bounds, $3n_s$ doubles per subproblem. A thief reads them with
+`MPI_Get`.
 
 **Record window** (each rank, for its home subproblems), fixed size per
-subproblem:
+subproblem and pass kind:
 
 | field | size |
 |---|---|
 | incumbents kept, valid count, write position | 2 int64 + `I` × variable count doubles |
-| last bound and its `write_id` | 1 double, 1 int64 |
+| last value (bound or objective) and its `write_id` | 1 double, 1 int64 |
 | moving mean of solve time, solve count | 1 double, 1 int64 |
 
 `I`, the number of incumbents kept, is an option (section 3.2: CPLEX gains
 from several). For uc with `I` = 3 and 8 subproblems per rank, that is
-8 × 3 × 438 KB, about 10.5 MB per rank.
+8 × 3 × 438 KB, about 10.5 MB per rank for each pass kind.
 
 **No locks.** During a pass only the claimer of a subproblem touches its
 record (the claim is exclusive), and it writes and flushes before entering
@@ -923,7 +956,8 @@ next pass, after the collective below.
 
 **Pass start**, in this order on each rank:
 
-1. Copy W and the bounds of its home subproblems into its W window.
+1. Copy W and the bounds of its home subproblems into its pass-input
+   window.
 2. `MPI_Gather` on the cluster communicator of the home subproblems' moving
    means to the cluster's host, which sorts them, writes the order list and
    resets the counter to zero.
@@ -947,11 +981,12 @@ That is the only collective a pass adds, apart from the final reduction.
   calls MPI. It needs `MPI_THREAD_MULTIPLE` anyway, so it does not weaken the
   FUNNELED argument for the dispatcher.
 
-### 10.6 Solves that give no bound
+### 10.6 Solves that give no usable result
 
-A subproblem's bound is accepted by its **termination condition**, never by
+A solve's result is accepted by its **termination condition**, never by
 the value the solver returns, since solvers differ on what they report after
-a bad solve:
+a bad solve. The rules are the pass kind's (section 10.1); for the Lagrangian
+bound:
 
 | termination | bound used |
 |---|---|
@@ -965,6 +1000,9 @@ runs to its end, so the other ranks are not left waiting, but it sends no
 bound. The run continues, and the next pass tries the subproblem again.
 A Lagrangian subproblem that is truly infeasible makes the whole problem
 infeasible. Phase 1 does not try to prove that; it reports it as a failure.
+For an xhat evaluation an infeasible subproblem is an answer, not a
+failure, and a pass could stop at the first one; that is for the xhat pass
+kind to decide.
 
 Maximization: the skeleton's objective sense is passed to `init`. The sum
 of best bounds is then an upper bound, and nothing else changes.
@@ -983,11 +1021,12 @@ The solver-layer changes of section 3.6, all in
 
 ### 10.7 Options and wiring
 
-- One `Config` method, `dispatch_lagrangian_args()`, with an option prefix
-  (section 10.10): the flag that turns the spoke on, K, M, cluster size, `I`,
-  node-local directory, files directory, kill-check period, the per-pass and
-  per-solve CSV files of section 3.8. The existing `--lagrangian-*` mipgap
-  and solver options apply unchanged.
+- Two `Config` methods (prefixes in section 10.10). `dispatch_args()` holds
+  what any pass kind uses: K, M, cluster size, `I`, node-local directory,
+  files directory, kill-check period, the per-pass and per-solve CSV files
+  of section 3.8. `dispatch_lagrangian_args()` holds the flag that turns the
+  spoke on. The existing `--lagrangian-*` mipgap and solver options apply
+  unchanged. A later xhat spoke adds its own flag and shares the first set.
 - The moving-mean weight is a named constant in the C++, documented, not an
   option (section 3.2 left it to the implementation).
 - `cfg_vanilla.dispatch_lagrangian_spoke(...)` builds the spoke dict.
@@ -1035,10 +1074,11 @@ may for the certified outer bound (PR #838).
 1. **Claim counter instead of claim flags** (section 10.4). Same guarantee,
    one atomic operation per claim, and the order list replaces a scan.
    Section 3.3 would be updated to match.
-2. **Where the C++ lives**: `mpisppy/aphfw_cpp/dispatch/` in the FW-APH
-   build (proposed), or a separate directory and build. The first shares the
-   solver selection and the CI job; the directory name then covers more than
-   FW-APH.
+2. **The move to `mpisppy/cpp/`** (section 10.1), as a pull request before
+   any dispatcher code: agreed in direction, not yet in detail. Open: does
+   `python -m mpisppy.aphfw_cpp.build` keep working as a pointer to the new
+   build, or go away with the docs updated? Proposed: let it go, since
+   FW-APH merged on 2026-11-20 and has few users.
 3. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
    allow two solves at once in one environment. Either one environment per
    held model plus one per streaming slot (simple; under token-server
@@ -1047,8 +1087,9 @@ may for the certified outer bound (PR #838).
    together and works against longest-first.
 4. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
    gap only?
-5. **Option prefix**: `dispatch_` or `lagrangian_dispatch_` (FW-APH uses
-   `aphfw_`).
+5. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
+   kind uses, and `--lagrangian-dispatch` for the flag that turns on the
+   Lagrangian spoke (FW-APH uses `aphfw_`).
 6. **Default files directory** when the user gives none (section 10.7):
    a new directory under the working directory, removed at the end of the
    run, or require the option.
