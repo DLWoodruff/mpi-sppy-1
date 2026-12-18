@@ -721,6 +721,9 @@ Decided:
 - Full dispatch across ranks: any rank can solve any subproblem
   (2026-12-16); section 3.3.
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
+- Options any pass kind uses have the prefix `dispatch_`, and
+  `--lagrangian-dispatch` turns on the Lagrangian spoke (2026-12-17);
+  section 10.7.
 - The timed gap rule in C++ is in phase II (2026-12-17); phase 1 uses the
   solver's time limit and MIP gap. Section 10.6.
 - The box bound transfer, the early bound and mixed passes are in phase II
@@ -1078,12 +1081,14 @@ from that pull request.
 
 ### 10.7 Options and wiring
 
-- Two `Config` methods (prefixes in section 10.10). `dispatch_args()` holds
-  what any pass kind uses: K, M, pod size, `I`, node-local directory,
-  files directory, kill-check period, the per-pass and per-solve CSV files
-  of section 3.8. `dispatch_lagrangian_args()` holds the flag that turns the
-  spoke on. The existing `--lagrangian-*` mipgap and solver options apply
-  unchanged. A later xhat spoke adds its own flag and shares the first set.
+- Two `Config` methods. `dispatch_args()` holds what any pass kind uses,
+  all with the prefix `dispatch_` (so `--dispatch-pod-size` and so on): K,
+  M, pod size, `I`, node-local directory, files directory, kill-check
+  period, the per-pass and per-solve CSV files of section 3.8.
+  `dispatch_lagrangian_args()` holds `--lagrangian-dispatch`, the flag that
+  turns the spoke on. The existing `--lagrangian-*` mipgap and solver
+  options apply unchanged. A later xhat spoke adds its own flag and shares
+  the `dispatch_` options. (Decided 2026-12-17; FW-APH uses `aphfw_`.)
 - The moving-average weight is a named constant in the C++, documented, not an
   option (section 3.2 left it to the implementation).
 - `cfg_vanilla.dispatch_lagrangian_spoke(...)` builds the spoke dict.
@@ -1128,9 +1133,6 @@ may for the certified outer bound (PR #838).
 
 ### 10.10 Questions for DLW
 
-1. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
-   kind uses, and `--lagrangian-dispatch` for the flag that turns on the
-   Lagrangian spoke (FW-APH uses `aphfw_`).
-2. **Default files directory** when the user gives none (section 10.7):
+1. **Default files directory** when the user gives none (section 10.7):
    a new directory under the working directory, removed at the end of the
    run, or require the option.
