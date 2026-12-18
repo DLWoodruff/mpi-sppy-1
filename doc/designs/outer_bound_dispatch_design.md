@@ -373,7 +373,9 @@ code is needed. Changes needed:
    license types, a license checkout per environment. Gurobi does not allow
    concurrent solves of models in one environment, so the natural layout is
    one environment per worker thread, which ties each held subproblem to a
-   worker.
+   worker. Decided instead (2026-12-17): one environment per held model and
+   one per streaming slot, so no held model is tied to a worker (section
+   10.5).
 4. **A timed gap rule in C++.** Done as a C++ callback it costs no Python per
    invocation. Needs a callback in each solver child.
 5. Smaller: `fullObjectiveRebuild()` rebuilds the whole objective for a W-only
@@ -485,7 +487,7 @@ printed once by the spoke's rank 0.
 | steals | attempts and successes; a success is a stolen file read from the shared filesystem: count, bytes and read time |
 | models | solves on a held model; reloads from node-local storage (count, read time) |
 | solves | by outcome: finished to gap; stopped with an incumbent; stopped with none (bound only); interrupted by the kill signal; failed |
-| startup | time the hub spent writing files, if it wrote them; time and bytes to copy files to node-local storage |
+| startup | time the hub spent writing files, if it wrote them; time and bytes to copy files to node-local storage; solver environments made, and the time to make them |
 | MPI | time per claim (one `MPI_Fetch_and_op`), mean and max: long claims are the stall of issue #869 |
 
 One option also writes one row per pass, and another one row per solve
@@ -779,6 +781,9 @@ Decided:
   dispatcher code (2026-12-17); section 10.1. FW-APH has one user, so the
   old build command and install path go away with no pointer, and
   `doc/src/aphfw.rst` notes the change.
+- One solver environment per held model and one per streaming slot
+  (2026-12-17); section 10.5. Not one per worker, which would tie held
+  models to workers and work against longest-first.
 
 Open: none for sections 1-9. Section 10.10 lists questions on the software
 design.
@@ -1000,6 +1005,14 @@ That is the only collective a pass adds, apart from the final reduction.
 - Models: the M − K held models of section 3.2 and K streaming slots. A
   claimed subproblem that is not held is loaded into a free slot, from
   node-local storage or (if stolen) from `files_dir`.
+- Solver environments (Gurobi `GRBenv`, CPLEX `CPXENVptr`): one per held
+  model and one per streaming slot, M on a rank, made once at startup. No
+  two solves ever share an environment, so any worker can solve any held
+  model and the longest-first order is never held up by an environment.
+  A slot's environment is kept and reused for each model loaded into it.
+  Under licenses that check out a license per environment (Gurobi token
+  servers, for one) that is M checkouts per rank; the startup statistics
+  report the number of environments made.
 - When `MPISPPY_MPI_PROGRESS_THREAD=1` (PR #959), that helper thread also
   calls MPI. It needs `MPI_THREAD_MULTIPLE` anyway, so it does not weaken the
   FUNNELED argument for the dispatcher.
@@ -1037,7 +1050,7 @@ The solver-layer changes of section 3.6, all in
    termination code instead of throwing;
 2. tell an interrupt by the abort flag from a stop by the timed gap rule;
 3. let the caller supply the solver environment (Gurobi `GRBenv`, CPLEX
-   `CPXENVptr`), section 10.10;
+   `CPXENVptr`), so a streaming slot reuses its environment (section 10.5);
 4. a timed gap rule as a C++ solver callback;
 5. a W-only objective update, and no `numeric_debug.lp` / `model.ilp`
    written to the working directory unless asked.
@@ -1107,17 +1120,11 @@ may for the certified outer bound (PR #838).
 
 ### 10.10 Questions for DLW
 
-1. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
-   allow two solves at once in one environment. Either one environment per
-   held model plus one per streaming slot (simple; under token-server
-   licenses each environment may check out a license), or K environments
-   with held models assigned to them, which constrains which jobs can run
-   together and works against longest-first.
-2. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
+1. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
    gap only?
-3. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
+2. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
    kind uses, and `--lagrangian-dispatch` for the flag that turns on the
    Lagrangian spoke (FW-APH uses `aphfw_`).
-4. **Default files directory** when the user gives none (section 10.7):
+3. **Default files directory** when the user gives none (section 10.7):
    a new directory under the working directory, removed at the end of the
    run, or require the option.
