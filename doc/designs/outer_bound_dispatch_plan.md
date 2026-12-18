@@ -70,7 +70,13 @@ after the other; the W-only update gives the same objective as a full
 rebuild on the existing small test problems. `test_aphfw_hub.py` and the
 FW-APH `ctest` cases pass unchanged.
 
-## Pull request 3: the dispatcher, with a stand-in solve
+## Pull request 3: the dispatcher and the Lagrangian spoke
+
+One pull request (decided 2026-12-17), so the dispatcher arrives with its
+first user. It is reviewed in two commits: the dispatcher with a stand-in
+solve, then the Lagrangian spoke.
+
+### The dispatcher
 
 `mpisppy/cpp/dispatch/`, a second module of the same build. Everything of
 section 10 that does not need a solver:
@@ -87,19 +93,16 @@ section 10 that does not need a solver:
   per held model and per slot (section 10.5);
 - the kill callback (section 10.3);
 - the counters of section 3.8, reduced at the end of the run;
-- pass kinds (section 10.1), with one kind in this pull request: a
-  stand-in whose solve sleeps for a time given per subproblem and pass.
+- pass kinds (section 10.1), with a stand-in kind, for tests only, whose
+  solve sleeps for a time given per subproblem and pass.
 
-Tests: `ctest` under `mpiexec -np 4`: every subproblem solved exactly once
-per pass over many passes, with pod sizes 1, 2 and 4; steals when one pod's
-work is longer; a kill in mid-pass ends `run_pass` on every rank with
-`killed`; a rank with no home subproblems. A Python test drives the same
-through the bindings.
+Tests: `ctest` under `mpiexec -np 4` with the stand-in: every subproblem
+solved exactly once per pass over many passes, with pod sizes 1, 2 and 4;
+steals when one pod's work is longer; a kill in mid-pass ends `run_pass`
+on every rank with `killed`; a rank with no home subproblems. A Python
+test drives the same through the bindings.
 
-This pull request adds code nothing in mpi-sppy uses yet; question 1 at
-the end asks whether that is acceptable upstream.
-
-## Pull request 4: the Lagrangian spoke, from MPS files
+### The Lagrangian spoke, from MPS files
 
 - The Lagrangian pass kind: W set and on, nonant bounds set, the best
   bound accepted by termination condition (section 10.6).
@@ -127,7 +130,7 @@ files written by the existing write-and-stop mode
 `--lagrangian-dispatch` and `--xhatshuffle` that closes farmer's gap to
 the EF optimum.
 
-## Pull request 5: Pyomo input
+## Pull request 4: Pyomo input
 
 The hub writes the files during a run (section 8 and 10.7):
 
@@ -147,13 +150,13 @@ Tests: farmer with integers from its Pyomo module, with and without a
 directory (the default one is gone after the run, a given one is kept),
 with bundles; the write-and-stop mode unchanged.
 
-## Pull request 6: per-pass and per-solve rows
+## Pull request 5: per-pass and per-solve rows
 
 The two CSV options of section 3.8 (off by default). Kept apart because
-the simulation of section 9 is their only user so far; it can merge with
-pull request 4 if that one stays small.
+the simulation of section 9 is their only user so far, and pull request 3
+is already large.
 
-## Measurements (after pull request 4)
+## Measurements (after pull request 3)
 
 On the cluster, the items of section 9 that need it: claim time across
 nodes with MPICH (with and without `MPICH_ASYNC_PROGRESS=1`) and OpenMPI
@@ -175,12 +178,10 @@ per-solve rows. Results go into section 9 of the design.
 
 ## Questions for DLW
 
-1. Pull request 3 adds C++ that nothing uses until pull request 4. Open it
-   alone (smaller to review), or fold 3 and 4 into one pull request?
-2. The dispatcher module's name. Section 10.2 says `_dispatch`, but pip
+1. The dispatcher module's name. Section 10.2 says `_dispatch`, but pip
    installs it as a top-level module, next to `aphfw_cpp`. Proposed:
    `mpisppy_dispatch`. And the pip distribution, now named for FW-APH,
    would build both modules (`aphfw-cpp` in `pyproject.toml`): rename it in
    pull request 3 (proposed `mpisppy-cpp`), or keep its name?
-3. An upstream issue that lists these pull requests, so each description
+2. An upstream issue that lists these pull requests, so each description
    can point to it?
