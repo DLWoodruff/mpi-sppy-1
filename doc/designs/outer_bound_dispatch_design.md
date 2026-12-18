@@ -377,7 +377,8 @@ code is needed. Changes needed:
    one per streaming slot, so no held model is tied to a worker (section
    10.5).
 4. **A timed gap rule in C++.** Done as a C++ callback it costs no Python per
-   invocation. Needs a callback in each solver child.
+   invocation. Needs a callback in each solver child. Phase II (decided
+   2026-12-17), with item 2, which only the timed gap rule needs.
 5. Smaller: `fullObjectiveRebuild()` rebuilds the whole objective for a W-only
    change (setting the `Obj` attribute of the nonant columns would do), and
    `solve()` writes `numeric_debug.lp` / `model.ilp` to the working directory.
@@ -720,6 +721,8 @@ Decided:
 - Full dispatch across ranks: any rank can solve any subproblem
   (2026-12-16); section 3.3.
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
+- The timed gap rule in C++ is in phase II (2026-12-17); phase 1 uses the
+  solver's time limit and MIP gap. Section 10.6.
 - The box bound transfer, the early bound and mixed passes are in phase II
   (2026-12-17); phase 1 reports a bound only when a pass ends. The LP-dual
   form waits on section 4. Section 5.
@@ -1027,7 +1030,7 @@ bound:
 | termination | bound used |
 |---|---|
 | optimal within gap | best bound |
-| stopped: time limit, timed gap rule, node limit | best bound if the solver reports one, with or without an incumbent (section 3.6, item 1) |
+| stopped: time limit, node limit, timed gap rule (phase II) | best bound if the solver reports one, with or without an incumbent (section 3.6, item 1) |
 | interrupted by the kill signal | none; the pass is killed (section 10.3) |
 | infeasible, unbounded, numerical error, solver error | none: a failed solve |
 
@@ -1044,14 +1047,19 @@ Maximization: the skeleton's objective sense is passed to `init`. The sum
 of best bounds is then an upper bound, and nothing else changes.
 
 The solver-layer changes of section 3.6, all in
-`solver_interfaces/`, each covered by the existing FW-APH tests:
+`solver_interfaces/`, each covered by the existing FW-APH tests. Items 2
+and 4 are phase II (decided 2026-12-17); phase 1 stops a solve only by the
+solver's own time limit and MIP gap (`--lagrangian-iterk-mipgap`,
+`--lagrangian-solver-options`, section 2.1), which end with their own
+termination codes, so it does not need item 2.
 
 1. accept a stopped MIP with no incumbent, returning its best bound and a
    termination code instead of throwing;
-2. tell an interrupt by the abort flag from a stop by the timed gap rule;
+2. (phase II) tell an interrupt by the abort flag from a stop by the timed
+   gap rule;
 3. let the caller supply the solver environment (Gurobi `GRBenv`, CPLEX
    `CPXENVptr`), so a streaming slot reuses its environment (section 10.5);
-4. a timed gap rule as a C++ solver callback;
+4. (phase II) a timed gap rule as a C++ solver callback;
 5. a W-only objective update, and no `numeric_debug.lp` / `model.ilp`
    written to the working directory unless asked.
 
@@ -1120,11 +1128,9 @@ may for the certified outer bound (PR #838).
 
 ### 10.10 Questions for DLW
 
-1. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
-   gap only?
-2. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
+1. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
    kind uses, and `--lagrangian-dispatch` for the flag that turns on the
    Lagrangian spoke (FW-APH uses `aphfw_`).
-3. **Default files directory** when the user gives none (section 10.7):
+2. **Default files directory** when the user gives none (section 10.7):
    a new directory under the working directory, removed at the end of the
    run, or require the option.
