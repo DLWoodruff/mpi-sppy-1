@@ -193,17 +193,27 @@ Proposed:
   compute node (`MPI_Comm_split_type` with `MPI_COMM_TYPE_SHARED`), since
   they share memory and node-local storage; an option sets a pod size
   instead. A pod's subproblems are its ranks' home subproblems.
-- **Claims.** Every subproblem has a claim flag for the pass, set with an
-  atomic `MPI_Compare_and_swap` in an MPI window over the cylinder; each
-  pod's flags are hosted by one of its ranks. Whoever sets the flag solves
-  the subproblem. Correctness does not depend on the order in which flags are
-  tried; the order is a policy.
-- **Order inside a pod.** A free worker slot claims the pod's
-  unclaimed subproblem with the longest expected solve time (the moving
-  average in its record), so the slow ones do not form the tail. Whether the
-  rank holds its model plays no part: estimates are never equal, so a
-  tie-break would never apply, and a rule preferring held models within one
-  standard deviation lost on sslp (section 3.9).
+- **Claims.** Each pod has a claim counter and a list of its subproblems in
+  claim order, both hosted by one of its ranks in an MPI window over the
+  cylinder. At the start of a pass the list is written and the counter set
+  to zero (section 10.4). A claim is one atomic `MPI_Fetch_and_op` that adds
+  1 to the counter and returns its old value *i*. If *i* is below the
+  pod's subproblem count, the claimer solves entry *i* of the list;
+  otherwise the pod has nothing left. Each value goes to exactly one
+  claimer, so no two ranks solve the same subproblem, and a claim is one
+  operation however late in the pass it comes.
+- **Order inside a pod.** The list is sorted by expected solve time (the
+  moving average in its record), longest first, so the slow ones do not
+  form the tail. Whether the rank holds its model plays no part: estimates
+  are never equal, so a tie-break would never apply, and a rule preferring
+  held models within one standard deviation lost on sslp (section 3.9).
+- **An alternative: a claim flag per subproblem**, set with an atomic
+  `MPI_Compare_and_swap`. A rank could then try subproblems in any order of
+  its own, for example its held models first, and correctness would not
+  depend on that order. The cost is a scan: late in a pass, a rank tries
+  flags that are already set, one remote operation each, before it finds a
+  free one. Not chosen (2026-12-17), since no decided rule needs a rank's
+  own order; it is the way to go if one does.
 - **Steals across pods.** When a pod has nothing left to claim, its
   ranks try other pods, chosen at random, with the same atomic claim. A
   thief reads the subproblem's W and record from the home rank, loads the
@@ -212,7 +222,7 @@ Proposed:
 - **End of a pass.** A rank whose pod has nothing left to claim, whose
   own solves are done, and whose steal attempts have failed a set number of
   times enters an `MPI_Iallreduce` of its partial sum, and keeps calling MPI
-  until it completes, so others can still claim from the flags it hosts.
+  until it completes, so others can still claim from the counter it hosts.
   Every subproblem is solved exactly once: each pod claims all of its own
   subproblems before its ranks stop, and each claimer finishes its solve
   before it enters the reduction. Failed steals cost balance, never
@@ -476,7 +486,7 @@ printed once by the spoke's rank 0.
 | models | solves on a held model; reloads from node-local storage (count, read time) |
 | solves | by outcome: finished to gap; stopped with an incumbent; stopped with none (bound only); interrupted by the kill signal; failed |
 | startup | time the hub spent writing files, if it wrote them; time and bytes to copy files to node-local storage |
-| MPI | time per claim (one `MPI_Compare_and_swap`), mean and max: long claims are the stall of issue #869 |
+| MPI | time per claim (one `MPI_Fetch_and_op`), mean and max: long claims are the stall of issue #869 |
 
 One option also writes one row per pass, and another one row per solve
 (subproblem, pass, rank, solve time, held or reloaded or stolen). The
@@ -557,7 +567,9 @@ all slots and the longest single solve), passes after the first:
 The claim time itself (section 9) was measured only on one machine:
 OpenMPI 5.0.11, 4 ranks on one node, shared-memory window. A claim took
 0.6 µs median whether the hosting rank waited in MPI, computed without MPI
-calls, or polled every 5 ms: no stall, as expected inside one node. The
+calls, or polled every 5 ms: no stall, as expected inside one node. That
+measurement used `MPI_Compare_and_swap`, from before the claim counter was
+chosen; `MPI_Fetch_and_op` is the same kind of single atomic operation. The
 cluster runs across nodes are still to do.
 
 ## 4. Question 2: root-node cuts under a new W
@@ -754,6 +766,9 @@ Decided:
   never applies, and a one-standard-deviation preference lost on sslp
   (section 3.9). Section 3.3. Solve times are kept as an exponentially
   weighted moving average.
+- Claims use one counter per pod with the pod's subproblems in a list,
+  not a flag per subproblem (2026-12-17); section 3.3, which also records
+  the flag alternative.
 
 - A rank that steals a subproblem from another pod reads its file from
   the shared filesystem (2026-12-17); section 3.4. Sending it over MPI is
@@ -773,8 +788,8 @@ design.
   `/dev/shm`), and the startup copy from the parallel filesystem with all
   nodes copying at once (section 3.4). The reads on one machine are done
   (3.7).
-- Time to claim a subproblem (one `MPI_Compare_and_swap`) while the rank
-  hosting the flag is solving, with MPICH with and without
+- Time to claim a subproblem (one `MPI_Fetch_and_op`) while the rank
+  hosting the counter is solving, with MPICH with and without
   `MPICH_ASYNC_PROGRESS=1`, and with OpenMPI, across nodes (section 3.3,
   issue #869). Inside one node with OpenMPI: no stall (section 3.9).
 - How much steals shorten a pass compared with static ownership: simulated,
@@ -924,18 +939,14 @@ rank. A rank reads each home subproblem's MPS file once at startup to learn
 its variable count.
 
 **Claim window** (hosted by one rank per pod): a counter (int64) and the
-pod's subproblems in claim order (int64 each). This replaces the
-per-subproblem flags of section 3.3 with the self-scheduling counter
-described there:
+pod's subproblems in claim order (int64 each), for the claims of section
+3.3:
 
 - A claim is `MPI_Fetch_and_op` (add 1) on the counter. A result *i* below
   the pod's count is a successful claim of entry *i* of the order,
   read with `MPI_Get` (or locally). Any other result is a failed claim. A
   thief does the same on another pod's counter.
-- Every entry goes to exactly one claimer. Failed claims push the counter
-  past the end and do no harm. The longest-first order of section 3.3 is the
-  order of the list, so a claim takes one atomic operation instead of a scan
-  of flags.
+- Failed claims push the counter past the end and do no harm.
 
 **Pass-input window** (each rank, for its home subproblems): W, lower and
 upper bounds, $3n_s$ doubles per subproblem. A thief reads them with
@@ -1089,25 +1100,22 @@ may for the certified outer bound (PR #838).
 
 ### 10.10 Questions for DLW
 
-1. **Claim counter instead of claim flags** (section 10.4). Same guarantee,
-   one atomic operation per claim, and the order list replaces a scan.
-   Section 3.3 would be updated to match.
-2. **The move to `mpisppy/cpp/`** (section 10.1), as a pull request before
+1. **The move to `mpisppy/cpp/`** (section 10.1), as a pull request before
    any dispatcher code: agreed in direction, not yet in detail. Open: does
    `python -m mpisppy.aphfw_cpp.build` keep working as a pointer to the new
    build, or go away with the docs updated? Proposed: let it go, since
    FW-APH merged on 2026-11-20 and has few users.
-3. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
+2. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
    allow two solves at once in one environment. Either one environment per
    held model plus one per streaming slot (simple; under token-server
    licenses each environment may check out a license), or K environments
    with held models assigned to them, which constrains which jobs can run
    together and works against longest-first.
-4. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
+3. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
    gap only?
-5. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
+4. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
    kind uses, and `--lagrangian-dispatch` for the flag that turns on the
    Lagrangian spoke (FW-APH uses `aphfw_`).
-6. **Default files directory** when the user gives none (section 10.7):
+5. **Default files directory** when the user gives none (section 10.7):
    a new directory under the working directory, removed at the end of the
    run, or require the option.
