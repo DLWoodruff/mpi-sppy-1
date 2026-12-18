@@ -1033,6 +1033,10 @@ beside the W-only update, and the debug files are still written for FW-APH
 unless it asks otherwise (item 5). The FW-APH tests then show nothing
 changed for it.
 
+FW-APH might gain from the timed gap rule too. When the pull request with
+items 2 and 4 is opened, we post an issue proposing it for FW-APH, linked
+from that pull request.
+
 ### 10.7 Options and wiring
 
 - Two `Config` methods (prefixes in section 10.10). `dispatch_args()` holds
