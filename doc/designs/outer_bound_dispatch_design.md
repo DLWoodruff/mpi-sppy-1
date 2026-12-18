@@ -177,7 +177,7 @@ problem, studied as self-scheduling and as work stealing:
 DLW's two starting ideas map onto these. Idea 1 (each rank picks its next
 subproblem itself and broadcasts the pick; on a collision the higher rank
 kills its solve) becomes self-scheduling: an atomic claim replaces the
-broadcast and the kill. Idea 2 (clusters of subproblems assigned to clusters
+broadcast and the kill. Idea 2 (groups of subproblems assigned to groups
 of ranks) becomes the hierarchy below.
 
 Proposed:
@@ -187,32 +187,33 @@ Proposed:
   `--lagrangian-rank-ratio`). The home rank keeps the subproblem's record and
   its W for the pass (section 3.4), and holds its model if it is in the held
   set. Homes do not move, so the hub read is unchanged.
-- **Clusters.** Ranks are grouped into clusters. By default a cluster is the
-  ranks on one compute node (`MPI_Comm_split_type` with
-  `MPI_COMM_TYPE_SHARED`), since they share memory and node-local storage; an
-  option sets a cluster size instead. A cluster's subproblems are its ranks'
-  home subproblems.
+- **Pods.** Ranks are grouped into *pods*: the ranks of a pod claim one
+  another's subproblems before they steal from other pods. ("Cluster" in
+  this document means the computer.) By default a pod is the ranks on one
+  compute node (`MPI_Comm_split_type` with `MPI_COMM_TYPE_SHARED`), since
+  they share memory and node-local storage; an option sets a pod size
+  instead. A pod's subproblems are its ranks' home subproblems.
 - **Claims.** Every subproblem has a claim flag for the pass, set with an
   atomic `MPI_Compare_and_swap` in an MPI window over the cylinder; each
-  cluster's flags are hosted by one of its ranks. Whoever sets the flag solves
+  pod's flags are hosted by one of its ranks. Whoever sets the flag solves
   the subproblem. Correctness does not depend on the order in which flags are
   tried; the order is a policy.
-- **Order inside a cluster.** A free worker slot claims the cluster's
+- **Order inside a pod.** A free worker slot claims the pod's
   unclaimed subproblem with the longest expected solve time (the moving
   mean in its record), so the slow ones do not form the tail. Whether the
   rank holds its model plays no part: estimates are never equal, so a
   tie-break would never apply, and a rule preferring held models within one
   standard deviation lost on sslp (section 3.9).
-- **Steals across clusters.** When a cluster has nothing left to claim, its
-  ranks try other clusters, chosen at random, with the same atomic claim. A
+- **Steals across pods.** When a pod has nothing left to claim, its
+  ranks try other pods, chosen at random, with the same atomic claim. A
   thief reads the subproblem's W and record from the home rank, loads the
   model from its MPS file, adds the bound to its own partial sum, and writes
   the new incumbent, bound and solve time back to the home record.
-- **End of a pass.** A rank whose cluster has nothing left to claim, whose
+- **End of a pass.** A rank whose pod has nothing left to claim, whose
   own solves are done, and whose steal attempts have failed a set number of
   times enters an `MPI_Iallreduce` of its partial sum, and keeps calling MPI
   until it completes, so others can still claim from the flags it hosts.
-  Every subproblem is solved exactly once: each cluster claims all of its own
+  Every subproblem is solved exactly once: each pod claims all of its own
   subproblems before its ranks stop, and each claimer finishes its solve
   before it enters the reduction. Failed steals cost balance, never
   correctness.
@@ -222,7 +223,7 @@ Proposed:
   the host makes an MPI call. The dispatching thread (section 3.5) therefore
   calls MPI (`MPI_Win_flush` or a test) while it waits on its workers.
 
-A cluster could also take subproblems from other clusters in advance, by
+A pod could also take subproblems from other pods in advance, by
 assigning homes longest-processing-time-first from the moving means
 (Graham, 1969) instead of using the hub's layout. That moves records and
 models, and changes what each rank reads from the hub. Not done: homes stay
@@ -253,7 +254,7 @@ References for this section:
 
 | data | changes | kept in |
 |---|---|---|
-| MPS and nonant JSON files | never (written once) | written to the shared filesystem, one flat directory as `write_scenario_files` writes it; at startup each cluster copies its own subproblems' files to node-local storage and reads only from there after that |
+| MPS and nonant JSON files | never (written once) | written to the shared filesystem, one flat directory as `write_scenario_files` writes it; at startup each pod copies its own subproblems' files to node-local storage and reads only from there after that |
 | the pass's W and nonant bounds for a subproblem | every pass | memory of the home rank, in a window; a thief reads them with `MPI_Get` |
 | the record (incumbents, last bound and its W, moving mean of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
 | live solver models | - | the rank that holds them |
@@ -268,7 +269,7 @@ about 0.75 s per solve, writing it after every solve is 2.3 MB/s per rank, or
 23 GB/s from 10,000 ranks to the shared filesystem, plus the reads. A restart
 needs the records only when checkpointing is on, and the checkpoint code
 would write them then. One subdirectory per subproblem would add 80,000
-directories without changing any of this. One per cluster would tie the
+directories without changing any of this. One per pod would tie the
 layout to node counts, which can change between runs.
 
 **What reloading from MPS costs, against keeping the model in memory.**
@@ -288,18 +289,18 @@ ranks read at once. If every uc solve reloaded from the shared filesystem,
 each solve slot would read 35 MB per 0.75 s, about 47 MB/s, and 4 slots on
 each of 10,000 ranks would need 1.9 TB/s. So on a supercomputer, reloads
 come from node-local storage: the shared filesystem is read once, at
-startup, when each cluster copies its own files (8 subproblems at 35 MB is
-280 MB per rank for uc). That covers every reload inside a cluster: the held
+startup, when each pod copies its own files (8 subproblems at 35 MB is
+280 MB per rank for uc). That covers every reload inside a pod: the held
 set, the subproblems streamed through the other slots, and claims between
 ranks of a node.
 
-A steal across clusters needs a file the thief's node did not copy. The
+A steal across pods needs a file the thief's node did not copy. The
 thief reads it from the shared filesystem. Steals are a small share of all
 solves, so the load is that share of the 1.9 TB/s above, and the end-of-run
 statistics (section 3.8) count them. If the cluster runs show filesystem
-load, the home cluster could send the file's bytes over MPI instead. Giving
-each cluster buddy clusters whose files it also copies was considered and
-dropped: node storage grows by one cluster's files per buddy, and steals
+load, the home pod could send the file's bytes over MPI instead. Giving
+each pod buddy pods whose files it also copies was considered and
+dropped: node storage grows by one pod's files per buddy, and steals
 are limited to the buddies.
 
 Node-local storage may be a disk or, on nodes without one, a RAM filesystem
@@ -493,7 +494,7 @@ the previous solution as MIP start. They matched the earlier numbers: sslp
 0.14 s mean and 0.09 s median per solve; uc 0.73 s, MPS read 76 ms median.
 
 Setup: 10,000 ranks, 8 subproblems per rank, K = 4, all home models held,
-clusters of 32 ranks unless stated. Assumptions, all of which the results
+pods of 32 ranks unless stated. Assumptions, all of which the results
 depend on:
 
 - Subproblem $j$ repeats the measured time sequence of a randomly chosen
@@ -512,13 +513,13 @@ depend on:
 Orders compared:
 
 - *static*: each rank solves only its own subproblems, longest first;
-- *longest-first*: the cluster's longest unclaimed subproblem, then steals
+- *longest-first*: the pod's longest unclaimed subproblem, then steals
   (section 3.3);
-- *owner-first*: a rank's own subproblems longest first, then the cluster's
+- *owner-first*: a rank's own subproblems longest first, then the pod's
   longest, then steals (the usual work-stealing order);
 - *affinity*: longest-first, but a rank skips a subproblem whose home rank
   has a free slot;
-- *reload-aware*: affinity, and a rank takes the cluster's subproblem $u$
+- *reload-aware*: affinity, and a rank takes the pod's subproblem $u$
   over its own longest $h$ only if $\mu_u - \mu_h$ exceeds $u$'s reload
   cost.
 
@@ -545,9 +546,9 @@ all slots and the longest single solve), passes after the first:
   sslp 1.10 to 1.18 (worse), uc 1.10 to 1.08 (better). It does not use the
   reload cost, which is what decides whether preferring a held model pays.
   Dropped (section 8).
-- Cluster size, longest-first with steals, sslp measured: 1.48 with one rank
-  per cluster, 1.19 with 8, 1.10 with 32. Steals across clusters add
-  little once clusters are large: 1.111 without them and 1.096 with them at
+- Pod size, longest-first with steals, sslp measured: 1.48 with one rank
+  per pod, 1.19 with 8, 1.10 with 32. Steals across pods add
+  little once pods are large: 1.111 without them and 1.096 with them at
   32 ranks; 1.22 and 1.19 at 8.
 - The first pass has no estimates. Against total solve time over all
   slots it took 1.53 to 1.58 on sslp and 1.08 to 1.16 on uc, depending on
@@ -742,21 +743,21 @@ Decided:
   the nonant `Var`s, a zero objective (for the sense, and for W and prox
   terms), the tree node list and the probability. So `W_from_flat_list`, the
   communicators and the hub's W layout work unchanged.
-- A cluster defaults to the ranks on one compute node, with an option to
-  set its size (2026-12-17); section 3.3. One rank per cluster gives plain
-  work stealing, and all ranks in one cluster gives plain self-scheduling.
+- A pod defaults to the ranks on one compute node, with an option to
+  set its size (2026-12-17); section 3.3. One rank per pod gives plain
+  work stealing, and all ranks in one pod gives plain self-scheduling.
 - Homes stay fixed to the hub's layout, and steals do all the balancing
   (2026-12-17); section 3.3. Homes assigned from solve-time averages are
   revisited only if the simulation in section 9 shows steals fall short.
-- Inside a cluster the order is longest-expected-first, with no preference
+- Inside a pod the order is longest-expected-first, with no preference
   for held models (2026-12-17): estimates are never equal, so a tie-break
   never applies, and a one-standard-deviation preference lost on sslp
   (section 3.9). Section 3.3. Solve times are kept as an exponentially
   weighted moving mean.
 
-- A rank that steals a subproblem from another cluster reads its file from
+- A rank that steals a subproblem from another pod reads its file from
   the shared filesystem (2026-12-17); section 3.4. Sending it over MPI is
-  added only if cluster runs show filesystem load; no buddy clusters.
+  added only if cluster runs show filesystem load; no buddy pods.
 
 - All the statistics in section 3.8 are reported (2026-12-17).
 
@@ -850,7 +851,7 @@ lib.init(comm,                # cylinder communicator (mpi4py), section 3.5
          files_dir,           # MPS + JSON directory
          node_local_dir,      # or None: read files_dir directly
          home_names,          # this rank's home subproblems, in hub order
-         options)             # dict: K, M, cluster size, solver options, ...
+         options)             # dict: K, M, pod size, solver options, ...
 result = lib.run_pass(kind,       # pass kind, section 10.1
                       write_id,
                       W,          # list of arrays, one per home subproblem;
@@ -917,20 +918,20 @@ holds `MPI_Win_lock_all` on them for the whole run. Every one-sided operation
 is followed by `MPI_Win_flush` to its target.
 
 **Startup table.** An `MPI_Allgather` gives every rank, for every
-subproblem: home rank, cluster, offsets into the home rank's windows,
+subproblem: home rank, pod, offsets into the home rank's windows,
 nonant count, variable count. At 80,000 subproblems that is a few MB per
 rank. A rank reads each home subproblem's MPS file once at startup to learn
 its variable count.
 
-**Claim window** (hosted by one rank per cluster): a counter (int64) and the
-cluster's subproblems in claim order (int64 each). This replaces the
+**Claim window** (hosted by one rank per pod): a counter (int64) and the
+pod's subproblems in claim order (int64 each). This replaces the
 per-subproblem flags of section 3.3 with the self-scheduling counter
 described there:
 
 - A claim is `MPI_Fetch_and_op` (add 1) on the counter. A result *i* below
-  the cluster's count is a successful claim of entry *i* of the order,
+  the pod's count is a successful claim of entry *i* of the order,
   read with `MPI_Get` (or locally). Any other result is a failed claim. A
-  thief does the same on another cluster's counter.
+  thief does the same on another pod's counter.
 - Every entry goes to exactly one claimer. Failed claims push the counter
   past the end and do no harm. The longest-first order of section 3.3 is the
   order of the list, so a claim takes one atomic operation instead of a scan
@@ -962,8 +963,8 @@ next pass, after the collective below.
 
 1. Copy W and the bounds of its home subproblems into its pass-input
    window.
-2. `MPI_Gather` on the cluster communicator of the home subproblems' moving
-   means to the cluster's host, which sorts them, writes the order list and
+2. `MPI_Gather` on the pod communicator of the home subproblems' moving
+   means to the pod's host, which sorts them, writes the order list and
    resets the counter to zero.
 3. `MPI_Barrier` on the cylinder communicator.
 
@@ -1035,7 +1036,7 @@ changed for it.
 ### 10.7 Options and wiring
 
 - Two `Config` methods (prefixes in section 10.10). `dispatch_args()` holds
-  what any pass kind uses: K, M, cluster size, `I`, node-local directory,
+  what any pass kind uses: K, M, pod size, `I`, node-local directory,
   files directory, kill-check period, the per-pass and per-solve CSV files
   of section 3.8. `dispatch_lagrangian_args()` holds the flag that turns the
   spoke on. The existing `--lagrangian-*` mipgap and solver options apply
@@ -1060,15 +1061,15 @@ changed for it.
 
 - **C++, no solver** (`ctest`, under `mpiexec -np 4`): the stand-in solve
   of section 10.1 with given times. Checks that every subproblem is solved
-  exactly once per pass, over many passes, with cluster sizes 1, 2 and 4;
-  that steals happen when one cluster's work is longer; and that a kill
+  exactly once per pass, over many passes, with pod sizes 1, 2 and 4;
+  that steals happen when one pod's work is longer; and that a kill
   mid-pass ends every rank's `run_pass` with `killed`.
 - **C++ with HiGHS**: the solver-layer changes of section 10.6, on the
   existing small test problems.
 - **Python, end to end** (`mpiexec`, a hub plus the spoke): farmer with
   integers and a small sslp. At the same W, the dispatch spoke's bound
   equals `LagrangianOuterBound`'s to within the MIP gap. Cases: M ≥ homes,
-  M < homes (reloads), cluster size 1 (steals), bundles.
+  M < homes (reloads), pod size 1 (steals), bundles.
 - CI: in the `aphfw-highs` job (the only one with a solver C API). The new
   test files go in their own file, registered in the workflow and in
   `run_coverage.bash`; no skipped tests.
