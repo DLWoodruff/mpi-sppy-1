@@ -375,7 +375,7 @@ code is needed. Changes needed:
    one environment per worker thread, which ties each held subproblem to a
    worker. Decided instead (2026-12-17): one environment per held model and
    one per streaming slot, so no held model is tied to a worker (section
-   10.5).
+   10.5). For Gurobi only (2026-12-18, section 8).
 4. **A timed gap rule in C++.** Done as a C++ callback it costs no Python per
    invocation. Needs a callback in each solver child. Phase II (decided
    2026-12-17), with item 2, which only the timed gap rule needs.
@@ -818,6 +818,13 @@ Decided:
 - One solver environment per held model and one per streaming slot
   (2026-12-17); section 10.5. Not one per worker, which would tie held
   models to workers and work against longest-first.
+- A caller-supplied environment is for Gurobi only (2026-12-18); sections
+  10.5 and 10.6, item 3. The CPLEX interface uses Concert, which does not
+  expose `CPXENVptr`: the CPLEX environment lives in each `IloCplex`, and
+  reusing it would mean reusing the `IloCplex` and swapping the model it
+  extracts. Xpress initializes once per process and HiGHS has no
+  environment. The reason to share, a license checkout per environment, is
+  Gurobi's.
 
 Open: none.
 
@@ -1038,14 +1045,19 @@ That is the only collective a pass adds, apart from the final reduction.
 - Models: the M − K held models of section 3.2 and K streaming slots. A
   claimed subproblem that is not held is loaded into a free slot, from
   node-local storage or (if stolen) from `files_dir`.
-- Solver environments (Gurobi `GRBenv`, CPLEX `CPXENVptr`): one per held
-  model and one per streaming slot, M on a rank, made once at startup. No
-  two solves ever share an environment, so any worker can solve any held
-  model and the longest-first order is never held up by an environment.
-  A slot's environment is kept and reused for each model loaded into it.
-  Under licenses that check out a license per environment (Gurobi token
-  servers, for one) that is M checkouts per rank; the startup statistics
-  report the number of environments made.
+- Gurobi environments (`GRBEnv`): one per held model and one per
+  streaming slot, M on a rank, made once at startup. No two solves ever
+  share an environment, so any worker can solve any held model and the
+  longest-first order is never held up by an environment. A slot's
+  environment is kept and reused for each model loaded into it. Under
+  licenses that check out a license per environment (Gurobi token servers,
+  for one) that is M checkouts per rank; the startup statistics report the
+  number of environments made, and the time to make them.
+- CPLEX, Xpress and HiGHS: each loaded model makes its own environment, as
+  FW-APH's do (decided 2026-12-18, section 8). For CPLEX that is one
+  `IloCplex` per model a slot loads. The startup and per-pass statistics
+  show what that costs; if cluster runs show it matters, reusing a slot's
+  `IloCplex` is a phase II item.
 - When `MPISPPY_MPI_PROGRESS_THREAD=1` (PR #959), that helper thread also
   calls MPI. It needs `MPI_THREAD_MULTIPLE` anyway, so it does not weaken the
   FUNNELED argument for the dispatcher.
@@ -1087,8 +1099,8 @@ termination codes, so it does not need item 2.
    termination code instead of throwing;
 2. (phase II) tell an interrupt by the abort flag from a stop by the timed
    gap rule;
-3. let the caller supply the solver environment (Gurobi `GRBenv`, CPLEX
-   `CPXENVptr`), so a streaming slot reuses its environment (section 10.5);
+3. let the caller supply the Gurobi environment (`GRBEnv`), so a streaming
+   slot reuses its environment (section 10.5; Gurobi only, section 8);
 4. (phase II) a timed gap rule as a C++ solver callback;
 5. a W-only objective update, and no `numeric_debug.lp` / `model.ilp`
    written to the working directory unless asked.

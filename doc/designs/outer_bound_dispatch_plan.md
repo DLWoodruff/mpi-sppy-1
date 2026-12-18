@@ -59,9 +59,10 @@ FW-APH's behavior does not change.
 1. A stopped MIP with no incumbent returns its best bound and a
    termination code, when the caller asks; otherwise it throws as now. In
    all four solver children (section 3.6, item 1).
-2. A caller may supply the solver environment (Gurobi `GRBenv`, CPLEX
-   `CPXENVptr`, and the Xpress and HiGHS equivalents where they have one).
-   With none, each interface makes its own, as now.
+2. A caller may supply the Gurobi environment (`GRBEnv`); with none, the
+   interface makes its own, as now. Gurobi only (design, section 8): CPLEX
+   keeps its environment inside each `IloCplex`, Xpress initializes once
+   per process, and HiGHS has none.
 3. A W-only objective update beside `fullObjectiveRebuild()`; the debug
    files (`numeric_debug.lp`, `model.ilp`) are written only when asked,
    and FW-APH asks.
