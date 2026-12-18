@@ -760,6 +760,28 @@ Decided:
   it, so writing them during a run is new. The spoke reads no file until the
   hub has written them all (a barrier on the global communicator during
   setup).
+- The hub writes the files after its presolve and before W and prox are
+  attached (2026-12-18). `--presolve` (FBBT, and OBBT if asked for) runs in
+  the `SPOpt` constructor (`mpisppy/spopt.py`), so the files carry the
+  tightened bounds of all variables, not only the nonants, and nonant
+  bounds already made the same across scenarios. The C++ bound spoke has no
+  Pyomo models and cannot presolve, so this is how it gets the tightening;
+  presolve need not run on the spoke's ranks. The bounds stay valid under
+  every W (section 4), so writing the files once is enough. Writing after
+  `PH_Prep` would be wrong: `write_scenario_files` writes the active
+  objective, which then has the W and prox terms. FW-APH's hub already
+  writes its files after its constructor (`mpisppy/opt/aphfw.py`), so its
+  files carry the presolved bounds too.
+
+  Nonant bounds tightened later in the run (e.g. by `ReducedCostsFixer`)
+  reach the C++ as `lb` and `ub` at the start of every pass (section 10.2),
+  with no new files. Bounds on other variables tightened after setup would
+  not reach it; nothing in mpi-sppy tightens those during a run today.
+
+  Files the user wrote with the write-and-stop mode
+  (`write_scenario_lp_mps_files_only`) carry no presolve: that mode builds
+  an `SPBase`, not an `SPOpt`. Files written by the hub during a run with
+  `--presolve` do.
 - The C++ bound spoke never builds full Pyomo models. It builds a skeleton
   per home subproblem from the JSON files, as the agnostic driver
   (`mpisppy/agnostic/agnostic.py`) does for AMPL, GAMS and gurobipy guests:
@@ -1100,7 +1122,8 @@ from that pull request.
 - `generic_cylinders`: the routine of section 8 that decides whether the hub
   writes the files. If the input is Pyomo and the spoke is on, the hub
   writes them with `write_scenario_files`, then a barrier on the global
-  communicator. When the user gave no directory
+  communicator. It writes them after the hub's constructor (so after
+  presolve) and before `PH_Prep` attaches W and prox (section 8). When the user gave no directory
   (`--write-scenario-lp-mps-files-dir`), files go to a new directory under
   the working directory, removed at the end of the run (decided
   2026-12-17). Global rank 0 makes it with a unique name (Python's

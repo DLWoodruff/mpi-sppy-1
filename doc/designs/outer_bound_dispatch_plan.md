@@ -138,7 +138,9 @@ The hub writes the files during a run (section 8 and 10.7):
 - the routine that decides whether the hub has files to write: none for
   `--mps-files-directory`; for a Pyomo model with `--lagrangian-dispatch`,
   `write_scenario_files` on the hub, one set per bundle when the run
-  bundles, then a barrier on the global communicator;
+  bundles, then a barrier on the global communicator; written after the
+  hub's constructor, so after presolve, and before `PH_Prep` attaches W
+  and prox (section 8);
 - `--write-scenario-lp-mps-files-dir` used as the directory during a run,
   which `_do_decomp` refuses today (`mpisppy/generic/extensions.py`); the
   write-and-stop mode keeps working;
@@ -149,7 +151,9 @@ The hub writes the files during a run (section 8 and 10.7):
 
 Tests: farmer with integers from its Pyomo module, with and without a
 directory (the default one is gone after the run, a given one is kept),
-with bundles; the write-and-stop mode unchanged.
+with bundles; the write-and-stop mode unchanged. With `--presolve`, a
+model whose bounds presolve tightens: the hub's files carry the tightened
+bounds, and their objective has no W or prox terms.
 
 ## Pull request 5: per-pass and per-solve rows
 
