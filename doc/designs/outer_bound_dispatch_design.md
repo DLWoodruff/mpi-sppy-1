@@ -1121,10 +1121,26 @@ from that pull request.
   mid-pass ends every rank's `run_pass` with `killed`.
 - **C++ with HiGHS**: the solver-layer changes of section 10.6, on the
   existing small test problems.
+- **Three-way bound check** (`mpiexec`): the EF, the Python Lagrangian
+  (`LagrangianOuterBound`'s solve of one pass) and the C++ Lagrangian (one
+  `run_pass`), on farmer with integers and on a small sslp, at two W:
+  - W = 0: both Lagrangians give the wait-and-see bound;
+  - a fixed nonzero W, read from a file in the format `--init-W-fname`
+    reads.
+
+  At each W the two Lagrangian bounds agree to within the MIP gap, and
+  both are at most the EF optimum (at least, for a maximization). A test
+  driver sets W on both and runs one pass of each, not a live run with a
+  hub, since in a live run each spoke bounds whichever hub W is current
+  when its pass starts, and the two could bound different W. Cases: M ≥
+  homes, M < homes (reloads), pod size 1 (steals), bundles. No test
+  compares the EF and the two Lagrangians today:
+  `test_multistage_finds_the_ef_optimum` (`test_aphfw_hub.py`) checks the
+  Python Lagrangian against the EF only, and FW-APH's C++ Lagrangian bounds
+  are not compared with either.
 - **Python, end to end** (`mpiexec`, a hub plus the spoke): farmer with
-  integers and a small sslp. At the same W, the dispatch spoke's bound
-  equals `LagrangianOuterBound`'s to within the MIP gap. Cases: M ≥ homes,
-  M < homes (reloads), pod size 1 (steals), bundles.
+  integers, with `--lagrangian-dispatch` and `--xhatshuffle`, closes the
+  gap to the EF optimum.
 - CI: in the `aphfw-highs` job (the only one with a solver C API). The new
   test files go in their own file, registered in the workflow and in
   `run_coverage.bash`; no skipped tests.
