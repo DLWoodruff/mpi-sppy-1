@@ -179,10 +179,12 @@ per-solve rows. Results go into section 9 of the design.
 
 ## Questions for DLW
 
-1. The dispatcher module's name. Section 10.2 says `_dispatch`, but pip
-   installs it as a top-level module, next to `aphfw_cpp`. Proposed:
-   `mpisppy_dispatch`. And the pip distribution, now named for FW-APH,
-   would build both modules (`aphfw-cpp` in `pyproject.toml`): rename it in
-   pull request 3 (proposed `mpisppy-cpp`), or keep its name? Neither
-   proposed name is liked (2026-12-17); open until a better one comes up,
-   and needed before pull request 3.
+1. The pip distribution's name. It is `aphfw-cpp` (`name =` in
+   `mpisppy/cpp/pyproject.toml`), but after pull request 3 the same install
+   holds both `aphfw_cpp` and `mpisppy_dispatch`. Rename it in pull request
+   3 (proposed `mpisppy-cpp`), or keep it? A rename changes only that line,
+   what `pip list` shows, and the docs; no import or build command changes.
+   FW-APH has two users, and each would run `pip uninstall aphfw-cpp` before
+   installing under the new name; `doc/src/aphfw.rst` would say so. The
+   proposed name is not liked (2026-12-17); needed before pull request 3.
+   (The module name was settled 2026-12-18: `mpisppy_dispatch`.)

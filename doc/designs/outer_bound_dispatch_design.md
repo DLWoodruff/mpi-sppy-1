@@ -787,9 +787,12 @@ Decided:
 
 - All the statistics in section 3.8 are reported (2026-12-17).
 - The C++ moves to `mpisppy/cpp/` in a pull request of its own, before any
-  dispatcher code (2026-12-17); section 10.1. FW-APH has one user, so the
+  dispatcher code (2026-12-17); section 10.1. FW-APH has two users, so the
   old build command and install path go away with no pointer, and
-  `doc/src/aphfw.rst` notes the change.
+  `doc/src/aphfw.rst` notes the change. Pull request #980.
+- The dispatcher module is named `mpisppy_dispatch` (2026-12-18); section
+  10.2. It is installed as a top-level module next to `aphfw_cpp`, so a
+  short name such as `_dispatch` could clash with another package.
 - One solver environment per held model and one per streaming slot
   (2026-12-17); section 10.5. Not one per worker, which would tie held
   models to workers and work against longest-first.
@@ -851,7 +854,7 @@ mpisppy/cpp/
   does not use the new dispatcher. Its only changes are the move above and
   the solver layer (section 10.6), where it keeps its current behavior.
 - **C++ dispatcher**, new, in `mpisppy/cpp/dispatch/`, a second pybind11
-  module (`_dispatch`) of the same build.
+  module (`mpisppy_dispatch`) of the same build.
 - **Solver layer**, shared, with the changes of section 3.6 (section 10.6).
 - **Python spoke**, new: `mpisppy/cylinders/dispatch_lagrangian_bounder.py`,
   class `DispatchLagrangianOuterBound(OuterBoundWSpoke)`.
@@ -881,7 +884,7 @@ solver.
 ### 10.2 Python and C++ interface
 
 ```
-lib = _dispatch.Dispatcher()
+lib = mpisppy_dispatch.Dispatcher()
 lib.init(comm,                # cylinder communicator (mpi4py), section 3.5
          files_dir,           # MPS + JSON directory
          node_local_dir,      # or None: read files_dir directly
@@ -1108,7 +1111,7 @@ from that pull request.
 - `SPOKE_BUILD_ORDER` and `SPOKE_FLAGS` (OOTB) gain the new flag, which
   `test_out_of_the_box.py` already requires. OOTB does not turn the spoke on
   by itself in phase 1.
-- The `_dispatch` module is built for one solver. The spoke checks at
+- The `mpisppy_dispatch` module is built for one solver. The spoke checks at
   construction that it matches `--solver-name` (ignoring `_persistent`) and
   stops with a message if not.
 
