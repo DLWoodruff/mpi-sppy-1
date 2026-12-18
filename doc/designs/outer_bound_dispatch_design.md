@@ -819,7 +819,7 @@ Open: none.
 ## 10. Software design
 
 Draft, 2026-12-17. The interfaces and data layouts that an implementation
-plan needs. Each part proposes an answer; section 10.10 lists the parts that
+plan needs; the plan is `outer_bound_dispatch_plan.md` in this directory. Each part proposes an answer; section 10.10 lists the parts that
 need a decision from DLW.
 
 ### 10.1 Pieces and where they live
