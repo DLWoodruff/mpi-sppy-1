@@ -775,6 +775,10 @@ Decided:
   added only if cluster runs show filesystem load; no buddy pods.
 
 - All the statistics in section 3.8 are reported (2026-12-17).
+- The C++ moves to `mpisppy/cpp/` in a pull request of its own, before any
+  dispatcher code (2026-12-17); section 10.1. FW-APH has one user, so the
+  old build command and install path go away with no pointer, and
+  `doc/src/aphfw.rst` notes the change.
 
 Open: none for sections 1-9. Section 10.10 lists questions on the software
 design.
@@ -823,9 +827,12 @@ mpisppy/cpp/
 - **The move** is its own pull request, before any dispatcher code: files
   move, nothing else changes. FW-APH keeps its `aphfw_` options and its
   module name. Its build command and the paths in CI, `run_coverage.bash`,
-  the Codecov settings and `doc/src/aphfw.rst` change with the directory
-  (section 10.10). The CI job `aphfw-highs` keeps its name, since job names
-  are required checks.
+  the Codecov settings and `doc/src/aphfw.rst` change with the directory.
+  The old build command (`python -m mpisppy.aphfw_cpp.build`) and install
+  path (`pip install ./mpisppy/aphfw_cpp`) simply stop working; nothing
+  points from them to the new ones. `doc/src/aphfw.rst` gives the new
+  commands and says they changed, and when. The CI job `aphfw-highs` keeps
+  its name, since job names are required checks.
 - **FW-APH's own dispatch is not changed.** `groupController`,
   `spControllerBase` and the rest of `FWAPH/` keep their code, and FW-APH
   does not use the new dispatcher. Its only changes are the move above and
@@ -1100,22 +1107,17 @@ may for the certified outer bound (PR #838).
 
 ### 10.10 Questions for DLW
 
-1. **The move to `mpisppy/cpp/`** (section 10.1), as a pull request before
-   any dispatcher code: agreed in direction, not yet in detail. Open: does
-   `python -m mpisppy.aphfw_cpp.build` keep working as a pointer to the new
-   build, or go away with the docs updated? Proposed: let it go, since
-   FW-APH merged on 2026-11-20 and has few users.
-2. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
+1. **Solver environments** (section 10.6, item 3). Gurobi and CPLEX do not
    allow two solves at once in one environment. Either one environment per
    held model plus one per streaming slot (simple; under token-server
    licenses each environment may check out a license), or K environments
    with held models assigned to them, which constrains which jobs can run
    together and works against longest-first.
-3. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
+2. **Timed gap rule** (section 10.6, item 4): in phase 1, or a time limit and
    gap only?
-4. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
+3. **Option prefixes** (section 10.7): `dispatch_` for the options any pass
    kind uses, and `--lagrangian-dispatch` for the flag that turns on the
    Lagrangian spoke (FW-APH uses `aphfw_`).
-5. **Default files directory** when the user gives none (section 10.7):
+4. **Default files directory** when the user gives none (section 10.7):
    a new directory under the working directory, removed at the end of the
    run, or require the option.
