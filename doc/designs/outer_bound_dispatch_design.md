@@ -134,7 +134,7 @@ cold start, every subproblem has a small *record*, kept by its home rank
 
 - the last incumbent, or the last few: CPLEX gains from several (section 3.7);
 - the last bound, with the W it was for (for section 5, in phase II);
-- an exponentially weighted moving mean of its solve time (the weight is
+- an exponentially weighted moving average of its solve time (the weight is
   left to the implementation), for the dispatch order (section 3.3).
 
 On sslp and uc the incumbent is all a live Gurobi model gains over a reloaded
@@ -200,7 +200,7 @@ Proposed:
   tried; the order is a policy.
 - **Order inside a pod.** A free worker slot claims the pod's
   unclaimed subproblem with the longest expected solve time (the moving
-  mean in its record), so the slow ones do not form the tail. Whether the
+  average in its record), so the slow ones do not form the tail. Whether the
   rank holds its model plays no part: estimates are never equal, so a
   tie-break would never apply, and a rule preferring held models within one
   standard deviation lost on sslp (section 3.9).
@@ -224,7 +224,7 @@ Proposed:
   calls MPI (`MPI_Win_flush` or a test) while it waits on its workers.
 
 A pod could also take subproblems from other pods in advance, by
-assigning homes longest-processing-time-first from the moving means
+assigning homes longest-processing-time-first from the moving averages
 (Graham, 1969) instead of using the hub's layout. That moves records and
 models, and changes what each rank reads from the hub. Not done: homes stay
 fixed and steals do the balancing (section 8).
@@ -256,7 +256,7 @@ References for this section:
 |---|---|---|
 | MPS and nonant JSON files | never (written once) | written to the shared filesystem, one flat directory as `write_scenario_files` writes it; at startup each pod copies its own subproblems' files to node-local storage and reads only from there after that |
 | the pass's W and nonant bounds for a subproblem | every pass | memory of the home rank, in a window; a thief reads them with `MPI_Get` |
-| the record (incumbents, last bound and its W, moving mean of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
+| the record (incumbents, last bound and its W, moving average of solve time) | after every solve of the subproblem | memory of the home rank, in a window; a thief writes it back with `MPI_Put` |
 | live solver models | - | the rank that holds them |
 
 Why a thief has to read W from the home rank: no rank can hold every
@@ -753,7 +753,7 @@ Decided:
   for held models (2026-12-17): estimates are never equal, so a tie-break
   never applies, and a one-standard-deviation preference lost on sslp
   (section 3.9). Section 3.3. Solve times are kept as an exponentially
-  weighted moving mean.
+  weighted moving average.
 
 - A rank that steals a subproblem from another pod reads its file from
   the shared filesystem (2026-12-17); section 3.4. Sending it over MPI is
@@ -948,7 +948,7 @@ subproblem and pass kind:
 |---|---|
 | incumbents kept, valid count, write position | 2 int64 + `I` × variable count doubles |
 | last value (bound or objective) and its `write_id` | 1 double, 1 int64 |
-| moving mean of solve time, solve count | 1 double, 1 int64 |
+| moving average of solve time, solve count | 1 double, 1 int64 |
 
 `I`, the number of incumbents kept, is an option (section 3.2: CPLEX gains
 from several). For uc with `I` = 3 and 8 subproblems per rank, that is
@@ -964,7 +964,7 @@ next pass, after the collective below.
 1. Copy W and the bounds of its home subproblems into its pass-input
    window.
 2. `MPI_Gather` on the pod communicator of the home subproblems' moving
-   means to the pod's host, which sorts them, writes the order list and
+   averages to the pod's host, which sorts them, writes the order list and
    resets the counter to zero.
 3. `MPI_Barrier` on the cylinder communicator.
 
@@ -1041,7 +1041,7 @@ changed for it.
   of section 3.8. `dispatch_lagrangian_args()` holds the flag that turns the
   spoke on. The existing `--lagrangian-*` mipgap and solver options apply
   unchanged. A later xhat spoke adds its own flag and shares the first set.
-- The moving-mean weight is a named constant in the C++, documented, not an
+- The moving-average weight is a named constant in the C++, documented, not an
   option (section 3.2 left it to the implementation).
 - `cfg_vanilla.dispatch_lagrangian_spoke(...)` builds the spoke dict.
 - `generic_cylinders`: the routine of section 8 that decides whether the hub
