@@ -11,7 +11,8 @@ and the software design of section 10. Phase II is listed at the end.
 
 - Each pull request targets Pyomo/mpi-sppy `main` and is merged before the
   next one is opened. Fork-internal stacked pull requests get no CI. Work
-  that follows is listed in the pull request description.
+  that follows is listed in the pull request description; there is no
+  upstream issue tracking the series (decided 2026-12-17).
 - Merge upstream `main` into the branch before pushing (no rebase).
 - Run locally, in `mpisppy12` with its `mpiexec` first on `PATH`:
   `python -m ruff check .`, the tests of every symbol the change touches
@@ -182,6 +183,6 @@ per-solve rows. Results go into section 9 of the design.
    installs it as a top-level module, next to `aphfw_cpp`. Proposed:
    `mpisppy_dispatch`. And the pip distribution, now named for FW-APH,
    would build both modules (`aphfw-cpp` in `pyproject.toml`): rename it in
-   pull request 3 (proposed `mpisppy-cpp`), or keep its name?
-2. An upstream issue that lists these pull requests, so each description
-   can point to it?
+   pull request 3 (proposed `mpisppy-cpp`), or keep its name? Neither
+   proposed name is liked (2026-12-17); open until a better one comes up,
+   and needed before pull request 3.
