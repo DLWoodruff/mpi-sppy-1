@@ -721,6 +721,9 @@ Decided:
 - Full dispatch across ranks: any rank can solve any subproblem
   (2026-12-16); section 3.3.
 - The unit of work is a subproblem (a scenario or a proper bundle); section 1.
+- When the user gives no files directory, the files go to a new directory
+  under the working directory, removed at the end of the run (2026-12-17);
+  section 10.7.
 - Options any pass kind uses have the prefix `dispatch_`, and
   `--lagrangian-dispatch` turns on the Lagrangian spoke (2026-12-17);
   section 10.7.
@@ -791,8 +794,7 @@ Decided:
   (2026-12-17); section 10.5. Not one per worker, which would tie held
   models to workers and work against longest-first.
 
-Open: none for sections 1-9. Section 10.10 lists questions on the software
-design.
+Open: none.
 
 ## 9. Things to measure before committing to details
 
@@ -1095,9 +1097,14 @@ from that pull request.
 - `generic_cylinders`: the routine of section 8 that decides whether the hub
   writes the files. If the input is Pyomo and the spoke is on, the hub
   writes them with `write_scenario_files`, then a barrier on the global
-  communicator. When the user gave no directory, files go to a new
-  directory under the working directory, removed at the end of the run
-  (section 10.10).
+  communicator. When the user gave no directory
+  (`--write-scenario-lp-mps-files-dir`), files go to a new directory under
+  the working directory, removed at the end of the run (decided
+  2026-12-17). Global rank 0 makes it with a unique name (Python's
+  `tempfile.mkdtemp` with `dir` the working directory), so two runs in one
+  directory do not collide, and broadcasts the name. A run that dies
+  leaves the directory behind. A directory the user gave is never
+  removed.
 - `SPOKE_BUILD_ORDER` and `SPOKE_FLAGS` (OOTB) gain the new flag, which
   `test_out_of_the_box.py` already requires. OOTB does not turn the spoke on
   by itself in phase 1.
@@ -1133,6 +1140,4 @@ may for the certified outer bound (PR #838).
 
 ### 10.10 Questions for DLW
 
-1. **Default files directory** when the user gives none (section 10.7):
-   a new directory under the working directory, removed at the end of the
-   run, or require the option.
+None at present.
