@@ -28,6 +28,8 @@ and the software design of section 10. Phase II is listed at the end.
 
 ## Pull request 1: move the C++ to `mpisppy/cpp/`
 
+Done: Pyomo/mpi-sppy#980, merged 2026-12-18 (f833fb03).
+
 Files move; nothing else changes (section 10.1).
 
 - `git mv mpisppy/aphfw_cpp` to `mpisppy/cpp`, with `FWAPH/`, its
