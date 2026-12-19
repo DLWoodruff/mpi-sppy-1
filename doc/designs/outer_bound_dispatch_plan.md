@@ -53,6 +53,8 @@ Files move; nothing else changes (section 10.1).
 
 ## Pull request 2: solver-layer changes for phase 1
 
+Done: Pyomo/mpi-sppy#981, merged 2026-12-19 (f9573d07).
+
 Section 10.6, items 1, 3 and 5. Each is new behavior a caller asks for;
 FW-APH's behavior does not change.
 
