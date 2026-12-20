@@ -27,6 +27,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <limits>
@@ -431,6 +432,27 @@ TEST_F(LinearUpdate, StartsFromSavedSolutionsGiveTheMIPAnIncumbent) {
   EXPECT_THROW(second->setStarts({{1.0}}), std::invalid_argument);
 }
 
+// A time limit is for each solve, not for all those of one object together.
+TEST_F(LinearUpdate, TimeLimitStartsOverAtEachSolve) {
+  auto solver = built({0.0, 0.0, 0.0}, "cover_lp");
+#if defined(USE_GUROBI)
+  solver->setOptionByName("TimeLimit", "1");
+#elif defined(USE_HIGHS)
+  solver->setOptionByName("time_limit", "0.05");
+#else
+  solver->setOptionByName("timelimit", "1");
+#endif
+  solver->setAcceptLimitStops(true);
+  const auto start = std::chrono::steady_clock::now();
+  for (int k = 0; std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1500);
+       ++k) {
+    W[0] = k % 5;
+    solver->updateNonantLinearObjective();
+    solver->solve();
+    ASSERT_EQ(solver->lastSolveEnd(), SolveEnd::optimal) << "solve " << k;
+  }
+}
+
 TEST(SolverLayer, OptionsByName) {
   auto solver = load("knapsack");
 #if defined(USE_GUROBI)
@@ -456,12 +478,10 @@ TEST(SolverLayer, OptionsByName) {
     EXPECT_TRUE(solver->setOptionByName(name, "0.0")) << name;
   }
 #endif
-  // the limit arrives: the solve stops on it
-  solver->stopAtOnce();
-  EXPECT_TRUE(solver->setOptionByName(limit, "1e-9"));
-  solver->setAcceptLimitStops(true);
+  // That a limit takes effect is tested in dispatch/tests/test_solver_slot.cpp.
+  EXPECT_TRUE(solver->setOptionByName(limit, "100"));
   solver->solve();
-  EXPECT_EQ(solver->lastSolveEnd(), SolveEnd::limit);
+  EXPECT_EQ(solver->lastSolveEnd(), SolveEnd::optimal);
 }
 
 // Changing W and calling the update gives what a full rebuild at that W

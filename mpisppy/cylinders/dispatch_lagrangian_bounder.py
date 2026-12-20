@@ -58,7 +58,9 @@ def check_dispatch_files(files_dir, names):
 
 
 def _is_maximization(mps_path):
-    """Whether the MPS file has an OBJSENSE section (or line) that says MAX."""
+    """Whether the MPS file has an OBJSENSE section (or line) that says to
+    maximize: solvers read MAX, MAXIMIZE, MAXIMISE and MAXIMUM.  The C++ checks
+    what its solver read, too."""
     in_objsense = False
     with open(mps_path) as f:
         for line in f:
@@ -70,9 +72,9 @@ def _is_maximization(mps_path):
             if words[0] == "OBJSENSE":
                 in_objsense = True
                 words = words[1:]
-            elif line[0] not in " \t" and words[0] not in ("MAX", "MAXIMIZE"):
+            elif line[0] not in " \t" and not words[0].startswith("MAX"):
                 in_objsense = False
-            if in_objsense and words and words[0] in ("MAX", "MAXIMIZE"):
+            if in_objsense and words and words[0].startswith("MAX"):
                 return True
     return False
 
@@ -110,6 +112,7 @@ class _DispatchLagrangianMixin:
             s._solver_plugin = None  # receive_nonant_bounds looks at it
         self._passes = 0
         self._names_of_failures = set()
+        self._told_of_no_bound = False
         self._solver_options = self._solver_options_for(1)
         self._dispatcher = module.Dispatcher()
         self._dispatcher.init(self.opt.mpicomm, files_dir,
@@ -151,6 +154,13 @@ class _DispatchLagrangianMixin:
                 self._names_of_failures.add(name)
                 print(f"WARNING: {type(self).__name__}: the solve of {failure}; "
                       "a pass with a failed solve gives no bound", flush=True)
+        if result["without_value"] > 0 and not self._told_of_no_bound:
+            self._told_of_no_bound = True
+            global_toc(f"WARNING: {type(self).__name__}: "
+                       f"{result['without_value']} solves stopped at a limit with "
+                       "no bound; a pass with such a solve gives no bound (not "
+                       "reported again before the end)",
+                       self.opt.cylinder_rank == 0)
         return result["value"] if result["complete"] else None
 
     def finish_dispatch(self):
@@ -188,7 +198,8 @@ def format_statistics(stats, skipped_W):
         f"max {stats['tail_seconds']['max']:.3f}",
         f"solves: {count('finished')} finished, "
         f"{count('stopped_with_incumbent')} stopped by a limit with a solution, "
-        f"{count('stopped_without_incumbent')} without one, "
+        f"{count('stopped_without_incumbent')} without one "
+        f"({count('without_value')} of the stopped solves had no bound), "
         f"{count('interrupted')} interrupted at the end, {count('failed')} failed",
         f"solve time: {spread('solve_seconds')}",
         f"models: {count('solves_held')} solves on one in memory, "

@@ -1376,6 +1376,12 @@ def dispatch_lagrangian_spoke(
             "--scenarios-per-bundle and --write-scenario-lp-mps-files-dir, and "
             "then run without it, with that directory as --mps-files-directory "
             "and with --turn-off-names-check.")
+    if cfg.get("cvar"):
+        raise RuntimeError(
+            "--lagrangian-dispatch cannot be used with --cvar: the spoke solves "
+            "the MPS files as they are. Write them with --cvar and "
+            "--write-scenario-lp-mps-files-dir, and then run from them without "
+            "--cvar.")
     if not cfg.get("lagrangian"):
         for name in _LAGRANGIAN_PYTHON_ONLY:
             if cfg.get(name):

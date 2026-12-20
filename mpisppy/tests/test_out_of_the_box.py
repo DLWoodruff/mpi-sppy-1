@@ -893,6 +893,15 @@ class TestOffLadderSpokesAreInTheRankModel(unittest.TestCase):
                 self.assertEqual(sum(d.rank_split.values()), ranks)
                 self.assertEqual(d.intra_ranks, max(d.rank_split.values()))
 
+    def test_lagrangian_dispatch_takes_the_place_of_lagrangian(self):
+        # they compute the same bound
+        d = self._decide(["--lagrangian-dispatch"], 6)
+        self.assertEqual(set(d.rank_split),
+                         {"(hub)", "--lagrangian-dispatch", "--xhatshuffle"})
+        both = self._decide(["--lagrangian-dispatch", "--lagrangian"], 6)
+        self.assertIn("--lagrangian", both.rank_split)
+        self.assertIn("--xhatshuffle", both.rank_split)
+
     def test_off_ladder_spoke_gets_the_default_ratio(self):
         off = sorted(ootb.SPOKE_FLAGS - _ladder_flags())[0]
         policy = ootb.load_policy()

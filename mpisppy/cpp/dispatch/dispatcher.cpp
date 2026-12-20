@@ -42,7 +42,7 @@ double now() {
 const char* const kCounters[] = {
     "solves_held", "solves_loaded", "solves_stolen",
     "finished", "stopped_with_incumbent", "stopped_without_incumbent",
-    "interrupted", "failed",
+    "without_value", "interrupted", "failed",
     "solve_seconds", "load_seconds", "stolen_load_seconds",
     "steal_attempts", "claims", "claim_seconds",
     "stolen_bytes", "slots", "slot_seconds", "startup_load_seconds",
@@ -118,7 +118,6 @@ void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
     MPI_Comm_split_type(comm_, MPI_COMM_TYPE_SHARED, rank_, MPI_INFO_NULL, &podComm_);
   }
   MPI_Comm_split_type(comm_, MPI_COMM_TYPE_SHARED, rank_, MPI_INFO_NULL, &nodeComm_);
-  if (!options_.nodeLocalDir.empty()) copyFiles(homeNames);
   MPI_Comm_rank(podComm_, &podRank_);
   MPI_Comm_size(podComm_, &podSize_);
 
@@ -143,6 +142,9 @@ void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
   std::vector<ModelInfo> infos;
   homeLoadSeconds_.assign(numHome_, 0.0);
   for (int h = 0; h < numHome_; ++h) {
+    // After the first load, which shows mistakes in the files and options:
+    // a run that ends by an exception leaves the copies behind.
+    if (h == 1 && !options_.nodeLocalDir.empty()) copyFiles(homeNames);
     Slot& slot = h < numHeld ? held_[h] : streaming_[0];
     const double t = now();
     infos.push_back(slot.model->load((localDir_.empty() ? filesDir_ : localDir_) + "/" +
@@ -151,6 +153,7 @@ void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
     counters_["startup_load_seconds"] += homeLoadSeconds_[h];
     slot.current = h;  // made global below
   }
+  if (numHome_ < 2 && !options_.nodeLocalDir.empty()) copyFiles(homeNames);  // collective
 
   exchangeTable(homeNames, infos);
   for (int h = 0; h < numHeld; ++h) held_[h].reserved = held_[h].current = firstHome_ + h;
@@ -657,6 +660,7 @@ void Dispatcher::finishJob(Job& job, const PassKind& kind, long long writeId,
     header.lastWriteId = writeId;
   } else {
     ++result.withoutValue;
+    counters_["without_value"] += 1;
   }
   if (hasIncumbent && options_.incumbentsKept > 0) {
     if (static_cast<int>(outcome.incumbent.size()) != e.vars) {

@@ -29,6 +29,12 @@ foreach(_ranks 1 4 8)
         TIMEOUT 120 PROCESSORS ${_ranks} ENVIRONMENT "${_mpi_env}")
 endforeach()
 
+# The solver models, without the dispatcher.
+add_executable(solver_slot_test test_solver_slot.cpp)
+target_link_libraries(solver_slot_test PRIVATE dispatch_solver GTest::gtest_main)
+include(GoogleTest)
+gtest_discover_tests(solver_slot_test DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 120)
+
 add_test(
     NAME dispatcher_bindings
     COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=$<TARGET_FILE_DIR:mpisppy_dispatch>

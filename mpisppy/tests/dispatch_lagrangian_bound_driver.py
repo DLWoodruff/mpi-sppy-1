@@ -10,13 +10,14 @@
 bounds of the scenarios in a directory of MPS and nonant files, at the same W.
 
     mpiexec -np N python -m mpi4py dispatch_lagrangian_bound_driver.py \
-        files_dir W_scale solver_name [upper_bound]
+        files_dir W_scale solver_name [lower upper]
 
-Each W is a fixed function of the scenario and the nonant, made to have
-probability-weighted mean zero, times W_scale.  If upper_bound is given, it is
-put on the first nonant of every scenario, as if the hub had sent it.  Prints one JSON line: the Python
-bound, and for each set of dispatcher options the bounds of two passes and the
-final statistics' sums.
+Two passes: at a fixed W times W_scale, and at the same W times W_scale + 5.
+If lower and upper are given, the second pass also has lower as a bound on the
+second nonant of every scenario and upper on the first, as if the hub had sent
+them.  A multistage tree must have branching factors 3 3.  Prints one JSON line:
+the Python bounds, and for each set of dispatcher options the C++ ones and the
+sums of the final statistics.
 """
 import json
 import math
@@ -35,6 +36,7 @@ from mpisppy.cylinders.lagrangian_bounder import _LagrangianMixin
 from mpisppy.cylinders.spcommunicator import SPCommunicator
 from mpisppy.cylinders.spwindow import Field
 from mpisppy.problem_io import mps_module
+from mpisppy.utils import sputils
 
 GAP = 1e-6
 
@@ -48,7 +50,7 @@ CASES = {
 }
 
 
-def make_opt(creator, kwargs, names, solver_name, **options):
+def make_opt(creator, kwargs, names, solver_name, all_nodenames, **options):
     return phbase.PHBase(
         dict({"solver_name": solver_name, "PHIterLimit": 1, "defaultPHrho": 1.0,
               "convthresh": 0.0, "verbose": False, "display_progress": False,
@@ -57,50 +59,44 @@ def make_opt(creator, kwargs, names, solver_name, **options):
               "turn_off_names_check": names[0].startswith("Bundle"),
               "iter0_solver_options": {"mipgap": GAP, "threads": 1},
               "iterk_solver_options": {"mipgap": GAP, "threads": 1}}, **options),
-        names, creator, scenario_creator_kwargs=kwargs)
+        names, creator, scenario_creator_kwargs=kwargs, all_nodenames=all_nodenames)
 
 
 def set_W(opt, scale):
-    """Mean zero over the scenarios.  All of them are two-stage."""
-    n = len(opt.all_scenario_names)
-    probs = opt.mpicomm.allgather(
-        {name: s._mpisppy_probability for name, s in opt.local_scenarios.items()})
-    prob = {name: p for part in probs for name, p in part.items()}
-
-    def raw(k, i):
-        return math.sin(1.0 + 3.7 * k + 1.3 * i)
-
+    """A fixed W, projected so that its mean is zero at every tree node."""
     order = {name: k for k, name in enumerate(opt.all_scenario_names)}
     for name, s in opt.local_scenarios.items():
         for i, ndn_i in enumerate(s._mpisppy_data.nonant_indices):
-            mean = sum(prob[other] * raw(k, i) for other, k in order.items())
-            s._mpisppy_model.W[ndn_i]._value = scale * (raw(order[name], i) - mean)
-    assert n > 1
+            s._mpisppy_model.W[ndn_i]._value = \
+                scale * math.sin(1.0 + 3.7 * order[name] + 1.3 * i)
+    phbase.project_W_to_zero_sum(opt)
 
 
-def tighten(opt, upper_bound):
-    """SPCommunicator.receive_nonant_bounds, with a hub that has sent
-    upper_bound for the first nonant."""
-    received = {}
-
-    def get_receive_buffer(buf, field, idx):
-        return True
-
-    def spoke_buffers(field, first, rest):
-        n = len(next(iter(opt.local_scenarios.values()))._mpisppy_data.nonant_indices)
-        received[field] = [(0, None, [first] + [rest] * (n - 1))]
-
-    inf = float("inf")
-    spoke_buffers(Field.NONANT_LOWER_BOUNDS, -inf, -inf)
-    spoke_buffers(Field.NONANT_UPPER_BOUNDS, upper_bound, inf)
+def tighten(opt, lower, upper):
+    """SPCommunicator.receive_nonant_bounds, with a hub that has sent lower for
+    the second nonant and upper for the first."""
+    n = len(next(iter(opt.local_scenarios.values()))._mpisppy_data.nonant_indices)
+    lbs, ubs = [-math.inf] * n, [math.inf] * n
+    ubs[0], lbs[1] = upper, lower
     SPCommunicator.receive_nonant_bounds(SimpleNamespace(
-        opt=opt, cylinder_rank=1, receive_field_spcomms=received,
-        get_receive_buffer=get_receive_buffer))
+        opt=opt, cylinder_rank=1,
+        receive_field_spcomms={Field.NONANT_LOWER_BOUNDS: [(0, None, lbs)],
+                               Field.NONANT_UPPER_BOUNDS: [(0, None, ubs)]},
+        get_receive_buffer=lambda buf, field, idx: True))
 
 
-def main(files_dir, scale, solver_name, upper_bound=None):
+def bounds_of_passes(lagrangian, scale, bounds):
+    """Two passes, the second at another W and, if given, with tighter bounds."""
+    set_W(lagrangian.opt, scale)
+    found = [lagrangian.lagrangian()]
+    set_W(lagrangian.opt, scale + 5.0)
+    if bounds:
+        tighten(lagrangian.opt, *bounds)
+    return found + [lagrangian.lagrangian()]
+
+
+def main(files_dir, scale, solver_name, *bounds):
     names = mps_module.scenario_names_creator(None)
-    n = len(names)
 
     class PythonLagrangian(_LagrangianMixin):
         def __init__(self, opt):
@@ -113,38 +109,44 @@ def main(files_dir, scale, solver_name, upper_bound=None):
         def __init__(self, opt):
             self.opt = opt
 
+    nodenames = None
+    if "ROOT_1" in all_nodes(files_dir, names):
+        nodenames = sputils.create_nodenames_from_branching_factors([3, 3])
     python = PythonLagrangian(make_opt(
         mps_module.scenario_creator,
-        {"cfg": SimpleNamespace(mps_files_directory=files_dir)}, names, solver_name))
+        {"cfg": SimpleNamespace(mps_files_directory=files_dir)}, names, solver_name,
+        nodenames))
     python.lagrangian_prep()
     python.opt._PHIter = 1
-    set_W(python.opt, scale)
-    if upper_bound is not None:
-        tighten(python.opt, upper_bound)
-    out = {"python": python.lagrangian(), "cases": {}, "scenarios": n}
+    out = {"python": bounds_of_passes(python, scale, bounds), "cases": {},
+           "scenarios": len(names)}
 
     for case, options in CASES.items():
         options = dict(options)
         if "node_local_dir" in options:
             options["node_local_dir"] = os.path.dirname(files_dir)
         cpp = CppLagrangian(make_opt(
-            skeleton_creator, {"files_dir": files_dir}, names, solver_name,
+            skeleton_creator, {"files_dir": files_dir}, names, solver_name, nodenames,
             dispatch_options=dict(
                 {"files_dir": files_dir, "kill_check_seconds": 1.0}, **options)))
         cpp.lagrangian_prep()
-        set_W(cpp.opt, scale)
-        if upper_bound is not None:
-            tighten(cpp.opt, upper_bound)
-        bounds = [cpp.lagrangian(1), cpp.lagrangian(2)]
+        found = bounds_of_passes(cpp, scale, bounds)
         stats = cpp.finish_dispatch()
         format_statistics(stats, 0)
-        out["cases"][case] = {"bounds": bounds,
+        out["cases"][case] = {"bounds": found,
                               "stats": {k: v["sum"] for k, v in stats.items()}}
     if MPI.COMM_WORLD.Get_rank() == 0:
         print("RESULT " + json.dumps(out), flush=True)
 
 
+def all_nodes(files_dir, names):
+    nodes = set()
+    for name in names:
+        with open(os.path.join(files_dir, name + "_nonants.json")) as f:
+            nodes |= set(json.load(f)["treeData"]["nodes"])
+    return nodes
+
+
 if __name__ == "__main__":
     mps_module.mps_files_directory = sys.argv[1]
-    main(sys.argv[1], float(sys.argv[2]), sys.argv[3],
-         float(sys.argv[4]) if len(sys.argv) > 4 else None)
+    main(sys.argv[1], float(sys.argv[2]), sys.argv[3], *map(float, sys.argv[4:]))

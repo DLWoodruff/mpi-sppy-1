@@ -53,6 +53,8 @@ CPLEXInterface::CPLEXInterface(const std::string& scenarioName,
     throw;
   }
 
+  if (objective.getSense() == IloObjective::Maximize) refuseMaximization();
+
   // Set up persistent logging (or silence)
   if (!logFileName.empty()) {
     logStream_ = std::make_unique<std::ofstream>(logFileName, std::ios::out | std::ios::app);
@@ -598,11 +600,11 @@ void CPLEXInterface::setStarts(const std::vector<std::vector<double>>& starts) {
 bool CPLEXInterface::setOptionByName(const std::string& name, const std::string& value) {
   try {
     if (name == "mip_tolerances_mipgap") {
-      cplex.setParam(IloCplex::Param::MIP::Tolerances::MIPGap, std::stod(value));
+      cplex.setParam(IloCplex::Param::MIP::Tolerances::MIPGap, optionNumber(name, value));
     } else if (name == "timelimit") {
-      cplex.setParam(IloCplex::Param::TimeLimit, std::stod(value));
+      cplex.setParam(IloCplex::Param::TimeLimit, optionNumber(name, value));
     } else if (name == "threads") {
-      cplex.setParam(IloCplex::Param::Threads, std::stoi(value));
+      cplex.setParam(IloCplex::Param::Threads, optionInt(name, value));
     } else {
       return false;
     }

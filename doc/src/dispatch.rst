@@ -76,8 +76,9 @@ Options
 ``--dispatch-node-local-dir``
    A directory that each compute node has to itself. If given, each rank copies
    the files of its own scenarios there at startup, and they are read from there
-   when a model is read again. The copies are removed at the end of the run. The
-   files of scenarios taken from other compute nodes are read from
+   when a model is read again. The copies are removed at the end of the run, but a run
+   that stops on an error can leave them behind, in a directory named
+   ``mpisppy_dispatch_`` and six characters. The files of scenarios taken from other compute nodes are read from
    ``--mps-files-directory``.
 
 ``--dispatch-kill-check-seconds``
@@ -92,7 +93,8 @@ CPLEX build takes only the relative MIP gap, the time limit and the number of
 threads, and ignores other options with a warning.
 
 A solve that stops at a time limit still gives a valid bound if the solver has
-one. If the solve of any scenario gives no bound, the spoke sends none for that W.
+one. If the solve of any scenario gives no bound, the spoke sends none for that W,
+and the first time this happens it prints a warning.
 
 Statistics
 ----------
@@ -109,5 +111,9 @@ Limitations
 * The files must be MPS files; ``.lp`` files are not read.
 * ``--scenarios-per-bundle`` cannot be used in the same run (see above).
 * It has no solve at iteration 0, so options for iteration 0 do not apply to it.
+* ``--cvar`` cannot be used in the same run. Write the files with it, then run
+  from them without it.
+* ``--solver-log-dir`` and ``--tee-rank0-solves`` do nothing for this spoke; its
+  solves print no log.
 * Extensions, ``--lagrangian-starting-mipgap``, ``--lagrangian-mipgaps-json`` and
   ``--lagrangian-try-jensens-first`` do not apply to it.

@@ -39,8 +39,7 @@ HiGHSInterface::HiGHSInterface(const std::string& scenarioName,
 
   const HighsLp& lp = highs_->getLp();
   if (lp.sense_ != ObjSense::kMinimize) {
-    throw std::runtime_error("HiGHS: " + mpsFileName + " is a maximization; "
-                             "the FW-APH solves assume minimization.");
+    refuseMaximization();
   }
   const HighsHessian& hessian = highs_->getModel().hessian_;
   if (hessian.dim_ > 0 &&
@@ -303,6 +302,8 @@ objAndBnd HiGHSInterface::solve() {
   cbState_->stopRequested.store(false, std::memory_order_relaxed);
   solveInProgress.store(true, std::memory_order_relaxed);
 
+  // Else a time limit counts the earlier solves of a continuous model too.
+  highs_->zeroAllClocks();
   if (highs_->run() == HighsStatus::kError) {
     throw std::runtime_error("HiGHS: run() failed for '" + scenarioName +
                              "'; the HiGHS log says why");
@@ -483,7 +484,7 @@ void HiGHSInterface::setStarts(const std::vector<std::vector<double>>& starts) {
 
 bool HiGHSInterface::setOptionByName(const std::string& name, const std::string& value) {
   if (name == "threads") {
-    requestThreads(std::stoi(value));  // one pool for all the objects
+    requestThreads(optionInt(name, value));  // one pool for all the objects
     return true;
   }
   if (highs_->setOptionValue(name, value) != HighsStatus::kOk) {

@@ -60,6 +60,7 @@ void GurobiInterface::loadModel() {
     std::cerr << "An unexpected error occurred during model construction or optimization." << std::endl;
     throw;
   }
+  if (model->get(GRB_IntAttr_ModelSense) == GRB_MAXIMIZE) refuseMaximization();
   // get the full, original cost vector using the original vars before we clear
   fullC.assign(numVars, 0.0);
   for (int i = 0; i < numVars; i++) {

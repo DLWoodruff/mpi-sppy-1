@@ -63,6 +63,7 @@ a setter call.
 #include <limits>
 #include <atomic>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -279,6 +280,36 @@ public:
   // relative MIP gap, the time limit and the threads).
   virtual bool setOptionByName(const std::string& name, const std::string& value) = 0;
 
+protected:
+  // Every solve minimizes.  A child class calls this for a file that says to
+  // maximize.
+  [[noreturn]] void refuseMaximization() const {
+    throw std::runtime_error(mpsFileName + " is a maximization; only minimization "
+                             "is supported.");
+  }
+  // For setOptionByName: all of value as a number, or as an int.
+  static double optionNumber(const std::string& name, const std::string& value) {
+    size_t used = 0;
+    double number = 0.0;
+    try {
+      number = std::stod(value, &used);
+    } catch (const std::exception&) {
+      used = std::string::npos;
+    }
+    if (used != value.size()) {
+      throw std::invalid_argument("solver option " + name + "=" + value + " is not a number");
+    }
+    return number;
+  }
+  static int optionInt(const std::string& name, const std::string& value) {
+    const double number = optionNumber(name, value);
+    if (number != std::floor(number) || std::abs(number) > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument("solver option " + name + "=" + value + " is not an integer");
+    }
+    return static_cast<int>(number);
+  }
+
+public:
   // A utility to let the caller create vectors to match nonants (W, e.g.)
   std::vector<double> createZerosToMatchNonants() const {
     return std::vector<double>(totalNonantCount, 0.0);

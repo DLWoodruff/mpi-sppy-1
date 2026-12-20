@@ -98,6 +98,10 @@ XpressInterface::XpressInterface(const std::string& scenarioName,
     xprsCheck(XPRSreadprob(prob_, mpsFileName.c_str(), ""),
               "XPRSreadprob");
 
+    double sense = 1.0;
+    xprsCheck(XPRSgetdblattrib(prob_, XPRS_OBJSENSE, &sense), "XPRSgetdblattrib(OBJSENSE)");
+    if (sense == XPRS_OBJ_MAXIMIZE) refuseMaximization();
+
     // Get number of variables
     xprsCheck(XPRSgetintattrib(prob_, XPRS_COLS, &numVars),
               "XPRSgetintattrib(COLS)");
@@ -767,11 +771,11 @@ bool XpressInterface::setOptionByName(const std::string& name, const std::string
   }
   int ret = 0;
   if (type == XPRS_TYPE_INT) {
-    ret = XPRSsetintcontrol(prob_, id, std::stoi(value));
+    ret = XPRSsetintcontrol(prob_, id, optionInt(name, value));
   } else if (type == XPRS_TYPE_INT64) {
-    ret = XPRSsetintcontrol64(prob_, id, std::stoll(value));
+    ret = XPRSsetintcontrol64(prob_, id, optionInt(name, value));
   } else if (type == XPRS_TYPE_DOUBLE) {
-    ret = XPRSsetdblcontrol(prob_, id, std::stod(value));
+    ret = XPRSsetdblcontrol(prob_, id, optionNumber(name, value));
   } else {
     ret = XPRSsetstrcontrol(prob_, id, value.c_str());
   }
