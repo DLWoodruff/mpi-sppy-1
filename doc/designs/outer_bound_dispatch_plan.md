@@ -93,7 +93,7 @@ section 10 that does not need a solver:
 - pods (`MPI_Comm_split_type`, or a given pod size), the startup table, the
   claim, pass-input and record windows, pass start and the claim counter
   (sections 3.3 and 10.4);
-- steals, the end of a pass (`MPI_Iallreduce` with the killed mark and the
+- steals, until every other pod has been found empty; the end of a pass (`MPI_Iallreduce` with the killed mark and the
   failed count), and MPI calls while the dispatching thread waits;
 - K worker threads, M held models and K streaming slots, one environment
   per held model and per slot (section 10.5);

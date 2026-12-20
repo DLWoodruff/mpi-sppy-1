@@ -220,12 +220,16 @@ Proposed:
   model from its MPS file, adds the bound to its own partial sum, and writes
   the new incumbent, bound and solve time back to the home record.
 - **End of a pass.** A rank whose pod has nothing left to claim, whose
-  own solves are done, and whose steal attempts have failed a set number of
-  times enters an `MPI_Iallreduce` of its partial sum, and keeps calling MPI
-  until it completes, so others can still claim from the counter it hosts.
+  own solves are done, and that has found every other pod empty enters an
+  `MPI_Iallreduce` of its partial sum, and keeps calling MPI until it
+  completes, so others can still claim from the counter it hosts. A pod
+  found empty is not tried again in the same pass, so a rank makes at most
+  one failed claim per pod. Stopping after a set number of failures was
+  considered and dropped (2026-12-19): when a few pods have most of the
+  work, ranks give up before they find them (section 3.9).
   Every subproblem is solved exactly once: each pod claims all of its own
   subproblems before its ranks stop, and each claimer finishes its solve
-  before it enters the reduction. Failed steals cost balance, never
+  before it enters the reduction. Failed steals cost time, never
   correctness.
 - **MPI progress.** A claim is a passive-target RMA operation on a window
   hosted by a rank that is busy solving. Issue #869: with MS-MPI, and with
@@ -520,7 +524,8 @@ depend on:
   the measured MPS read plus the measured reload time, and a stolen file is
   read as fast as a local one (the shared filesystem was not measured).
 - Claims and steals take no time. A slot that fails 3 random steals idles
-  until the pass ends.
+  until the pass ends. (The design has no such limit; see the end of this
+  section.)
 - Estimates are exponentially weighted with weight 0.3.
 
 Orders compared:
@@ -566,6 +571,28 @@ all slots and the longest single solve), passes after the first:
 - The first pass has no estimates. Against total solve time over all
   slots it took 1.53 to 1.58 on sslp and 1.08 to 1.16 on uc, depending on
   the order.
+
+How long a rank looks for work in other pods was simulated separately
+(2026-12-19): 10,000 ranks in pods of 32, 4 solves at a time, 40 subproblems
+per rank, 0.02 ms per claim at another pod, lognormal solve times, and made-up
+differences between pods. Pass time divided by the same lower bound, by the
+number of failed steals in a row after which a rank stops:
+
+| work in the pods | 3 | 10 | 30 | no limit |
+|---|---|---|---|---|
+| even | 1.10 | 1.10 | 1.10 | 1.10 |
+| half the pods have 1.5 times as much | 1.24 | 1.20 | 1.20 | 1.20 |
+| 1 pod in 10 has 3 times as much | 2.48 | 1.64 | 1.36 | 1.36 |
+| 1 pod in 30 has 8 times as much | 1.93 | 1.43 | 1.04 | 1.04 |
+
+- With 8 subproblems per rank the limit made no difference: the longest
+  solve set the pass time.
+- With no limit each rank makes about 312 failed claims per pass. At 0.2 ms
+  per claim that added less than 1% to the pass. Many ranks claiming from
+  one counter at once was not simulated.
+- If failed claims prove expensive on a cluster, ranks can share a list of
+  the pods that still have work: simulated, that did about as well as no
+  limit with almost no failed claims.
 
 The claim time itself (section 9) was measured only on one machine:
 OpenMPI 5.0.11, 4 ranks on one node, shared-memory window. A claim took
