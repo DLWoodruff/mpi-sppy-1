@@ -575,3 +575,40 @@ void CPLEXInterface::updateNonantLinearObjective() {
   nonantVars.end();  // the array, not the variables in it
   coefs.end();
 }
+
+void CPLEXInterface::setStarts(const std::vector<std::vector<double>>& starts) {
+  if (starts.empty() || !cplex.isMIP()) return;
+  for (const std::vector<double>& start : starts) {
+    if (static_cast<IloInt>(start.size()) != vars.getSize()) {
+      throw std::invalid_argument("CPLEX setStarts: wrong number of values");
+    }
+    IloNumArray values(env, vars.getSize());
+    for (IloInt i = 0; i < vars.getSize(); ++i) values[i] = start[static_cast<size_t>(i)];
+    try {
+      cplex.addMIPStart(vars, values);
+    } catch (const IloException& e) {
+      std::cerr << "Warning: CPLEX took no start for '" << scenarioName << "': "
+                << e.getMessage() << std::endl;
+    }
+    values.end();
+  }
+}
+
+// Pyomo's names for the parameters.  Concert has no lookup by name.
+bool CPLEXInterface::setOptionByName(const std::string& name, const std::string& value) {
+  try {
+    if (name == "mip_tolerances_mipgap") {
+      cplex.setParam(IloCplex::Param::MIP::Tolerances::MIPGap, std::stod(value));
+    } else if (name == "timelimit") {
+      cplex.setParam(IloCplex::Param::TimeLimit, std::stod(value));
+    } else if (name == "threads") {
+      cplex.setParam(IloCplex::Param::Threads, std::stoi(value));
+    } else {
+      return false;
+    }
+  } catch (const IloException& e) {
+    throw std::invalid_argument("CPLEX parameter " + name + "=" + value + ": " +
+                                e.getMessage());
+  }
+  return true;
+}

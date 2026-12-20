@@ -747,3 +747,34 @@ void XpressInterface::clearModel() {
   solution_.clear();
   isMIP_ = false;
 }
+
+void XpressInterface::setStarts(const std::vector<std::vector<double>>& starts) {
+  if (!isMIP_) return;
+  for (const std::vector<double>& start : starts) {
+    if (static_cast<int>(start.size()) != numVars) {
+      throw std::invalid_argument("Xpress setStarts: wrong number of values");
+    }
+    XPRSaddmipsol(prob_, numVars, start.data(), nullptr, nullptr);
+  }
+}
+
+bool XpressInterface::setOptionByName(const std::string& name, const std::string& value) {
+  const std::string what = "Xpress control " + name + "=" + value;
+  int id = 0, type = XPRS_TYPE_NOTDEFINED;
+  if (XPRSgetcontrolinfo(prob_, name.c_str(), &id, &type) != 0 ||
+      type == XPRS_TYPE_NOTDEFINED) {
+    throw std::invalid_argument(what + ": there is no such control");
+  }
+  int ret = 0;
+  if (type == XPRS_TYPE_INT) {
+    ret = XPRSsetintcontrol(prob_, id, std::stoi(value));
+  } else if (type == XPRS_TYPE_INT64) {
+    ret = XPRSsetintcontrol64(prob_, id, std::stoll(value));
+  } else if (type == XPRS_TYPE_DOUBLE) {
+    ret = XPRSsetdblcontrol(prob_, id, std::stod(value));
+  } else {
+    ret = XPRSsetstrcontrol(prob_, id, value.c_str());
+  }
+  xprsCheck(ret, what.c_str());
+  return true;
+}

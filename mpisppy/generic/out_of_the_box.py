@@ -171,7 +171,7 @@ class Decision:
 SPOKE_FLAGS = frozenset({
     "--lagrangian", "--fwph", "--ph-dual", "--ph-xfeas-spoke", "--relaxed-ph",
     "--subgradient", "--reduced-costs", "--xhatshuffle", "--xhatxbar",
-    "--xhatlshaped", "--certified-outer-bound",
+    "--xhatlshaped", "--certified-outer-bound", "--lagrangian-dispatch",
 })
 # The order build_spoke_list appends spokes in, which is the order
 # WheelSpinner sees them. apportion_ranks breaks largest-remainder ties by
@@ -181,9 +181,10 @@ SPOKE_FLAGS = frozenset({
 # assembles from this tuple so there is one declaration of the order.
 SPOKE_BUILD_ORDER = (
     # --certified-outer-bound sits where build_spoke_list appended it before the
-    # order moved here: right after --lagrangian.
-    "--fwph", "--lagrangian", "--certified-outer-bound", "--ph-dual",
-    "--relaxed-ph", "--subgradient", "--xhatshuffle", "--xhatxbar",
+    # order moved here: after --lagrangian.
+    "--fwph", "--lagrangian", "--lagrangian-dispatch",
+    "--certified-outer-bound", "--ph-dual", "--relaxed-ph",
+    "--subgradient", "--xhatshuffle", "--xhatxbar",
     "--reduced-costs", "--xhatlshaped", "--ph-xfeas-spoke",
 )
 

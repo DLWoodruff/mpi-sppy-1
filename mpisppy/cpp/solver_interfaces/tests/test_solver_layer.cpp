@@ -409,6 +409,61 @@ TEST_F(LinearUpdate, StartAtCurrentGivesTheMIPAnIncumbent) {
   EXPECT_TRUE(std::isfinite(r.obj)) << r.obj;
 }
 
+// The same, with the start taken from another object's solution, as for a model
+// that was read again: here only setStarts can have given it.
+TEST_F(LinearUpdate, StartsFromSavedSolutionsGiveTheMIPAnIncumbent) {
+  auto first = built({0.0, 0.0}, "split");
+  first->solve();
+  const std::vector<double> saved = first->copyEntireSolution();
+
+  W[0] = 1.0;
+  auto second = load("split");
+  second->attach_W(W);
+  second->set_WOn(true);
+  second->fullObjectiveRebuild();
+  second->stopAtRoot();
+  second->setAcceptLimitStops(true);
+  second->setStarts({});  // none is no error
+  second->setStarts({saved, saved});
+  const objAndBnd r = second->solve();
+  EXPECT_TRUE(second->lastSolveHasIncumbent());
+  EXPECT_TRUE(std::isfinite(r.obj)) << r.obj;
+  EXPECT_THROW(second->setStarts({{1.0}}), std::invalid_argument);
+}
+
+TEST(SolverLayer, OptionsByName) {
+  auto solver = load("knapsack");
+#if defined(USE_GUROBI)
+  const char *gap = "MIPGap", *limit = "TimeLimit", *threads = "Threads";
+#elif defined(USE_CPLEX)
+  const char *gap = "mip_tolerances_mipgap", *limit = "timelimit", *threads = "threads";
+#elif defined(USE_XPRESS)
+  const char *gap = "miprelstop", *limit = "timelimit", *threads = "threads";
+#else
+  const char *gap = "mip_rel_gap", *limit = "time_limit", *threads = "threads";
+#endif
+  EXPECT_TRUE(solver->setOptionByName(gap, "0.01"));
+  EXPECT_TRUE(solver->setOptionByName(threads, "1"));
+#if defined(USE_CPLEX)
+  EXPECT_FALSE(solver->setOptionByName("no_such_option", "1"));
+#else
+  EXPECT_THROW(solver->setOptionByName("no_such_option", "1"), std::invalid_argument);
+#endif
+  EXPECT_THROW(solver->setOptionByName(gap, "abc"), std::exception);
+#if defined(USE_XPRESS)
+  // what mpi-sppy's mipgap and time_limit become for Xpress
+  for (const char* name : {"miprelcutoff", "mipaddcutoff", "maxtime"}) {
+    EXPECT_TRUE(solver->setOptionByName(name, "0.0")) << name;
+  }
+#endif
+  // the limit arrives: the solve stops on it
+  solver->stopAtOnce();
+  EXPECT_TRUE(solver->setOptionByName(limit, "1e-9"));
+  solver->setAcceptLimitStops(true);
+  solver->solve();
+  EXPECT_EQ(solver->lastSolveEnd(), SolveEnd::limit);
+}
+
 // Changing W and calling the update gives what a full rebuild at that W
 // gives.  W = (10, 0, 0) makes X2 the cheapest choice, (10, 10, 0) X3.
 TEST_F(LinearUpdate, MatchesFullRebuild) {

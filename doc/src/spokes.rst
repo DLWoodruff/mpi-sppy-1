@@ -33,6 +33,10 @@ This bound is based on the paper `Obtaining lower bounds from the progressive
 hedging algorithm for stochastic mixed-integer programs` by Gade et al
 [gade2016]_. It takes W values from the hub and uses them to compute a bound.
 
+For MIP scenarios with uneven solve times, ``--lagrangian-dispatch`` computes the
+same bound with an optional compiled module that shares the solves among the
+spoke's ranks; see :ref:`sec-dispatch`.
+
 
 .. _certified-outer-bound-spoke:
 

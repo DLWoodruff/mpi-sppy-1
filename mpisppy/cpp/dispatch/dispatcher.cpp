@@ -8,10 +8,14 @@
 ///////////////////////////////////////////////////////////////////////////////
 #include "dispatcher.hpp"
 
+#include <stdlib.h>  // mkdtemp
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <numeric>
 #include <set>
@@ -41,7 +45,11 @@ const char* const kCounters[] = {
     "interrupted", "failed",
     "solve_seconds", "load_seconds", "stolen_load_seconds",
     "steal_attempts", "claims", "claim_seconds",
-    "slots", "slot_seconds", "startup_load_seconds"};
+    "stolen_bytes", "slots", "slot_seconds", "startup_load_seconds",
+    "copy_seconds", "copy_bytes"};
+
+// A subproblem's files are its name with these added.
+const char* const kFileEndings[] = {".mps", "_nonants.json"};
 
 }  // namespace
 
@@ -66,7 +74,7 @@ Dispatcher::~Dispatcher() {
 void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
                       const std::string& filesDir,
                       const std::vector<std::string>& homeNames, const Options& options) {
-  if (ready_) throw std::logic_error("Dispatcher::init called twice");
+  if (used_) throw std::logic_error("a Dispatcher can be given to init only once");
   if (options.simultaneousSolves < 1) {
     throw std::invalid_argument("dispatcher: simultaneous solves must be at least 1");
   }
@@ -89,20 +97,28 @@ void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
         "dispatcher: with MPI_THREAD_FUNNELED it must be called from the main thread");
   }
 
+  used_ = true;  // even if what follows throws
   options_ = options;
   backend_ = std::move(backend);
   filesDir_ = filesDir;
   for (const char* name : kCounters) counters_[name] = 0.0;
 
+  // No return code is looked at below, and mpi4py's communicators only return
+  // them.  Communicators made from this one inherit the handler.
   MPI_Comm_dup(comm, &comm_);
+  MPI_Comm_set_errhandler(comm_, MPI_ERRORS_ARE_FATAL);
   MPI_Comm_rank(comm_, &rank_);
   MPI_Comm_size(comm_, &size_);
+  requireSame({options_.podSize, options_.incumbentsKept},
+              "the pod size and the number of incumbents kept");
   random_.seed(static_cast<std::uint64_t>(rank_) + 1);
   if (options_.podSize > 0) {
     MPI_Comm_split(comm_, rank_ / options_.podSize, rank_, &podComm_);
   } else {
     MPI_Comm_split_type(comm_, MPI_COMM_TYPE_SHARED, rank_, MPI_INFO_NULL, &podComm_);
   }
+  MPI_Comm_split_type(comm_, MPI_COMM_TYPE_SHARED, rank_, MPI_INFO_NULL, &nodeComm_);
+  if (!options_.nodeLocalDir.empty()) copyFiles(homeNames);
   MPI_Comm_rank(podComm_, &podRank_);
   MPI_Comm_size(podComm_, &podSize_);
 
@@ -129,7 +145,8 @@ void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
   for (int h = 0; h < numHome_; ++h) {
     Slot& slot = h < numHeld ? held_[h] : streaming_[0];
     const double t = now();
-    infos.push_back(slot.model->load(filesDir_ + "/" + homeNames[h], homeNames[h]));
+    infos.push_back(slot.model->load((localDir_.empty() ? filesDir_ : localDir_) + "/" +
+                                         homeNames[h], homeNames[h]));
     homeLoadSeconds_[h] = now() - t;
     counters_["startup_load_seconds"] += homeLoadSeconds_[h];
     slot.current = h;  // made global below
@@ -141,6 +158,55 @@ void Dispatcher::init(MPI_Comm comm, std::unique_ptr<Backend> backend,
   makeWindows();
   startWorkers();
   ready_ = true;
+}
+
+// Throw, on every rank, unless every rank gives the same values.  No rank
+// returns before all have called.
+void Dispatcher::requireSame(const std::vector<long long>& values, const std::string& what) {
+  std::vector<long long> low(values);
+  for (long long v : values) low.push_back(-v);
+  MPI_Allreduce(MPI_IN_PLACE, low.data(), static_cast<int>(low.size()), MPI_LONG_LONG, MPI_MIN,
+                comm_);
+  for (size_t k = 0; k < values.size(); ++k) {
+    if (low[k] != -low[values.size() + k]) {
+      throw std::invalid_argument("dispatcher: " + what + " must be the same on every rank");
+    }
+  }
+}
+
+// Copy this rank's files to a directory made for this run on its compute node.
+void Dispatcher::copyFiles(const std::vector<std::string>& names) {
+  namespace fs = std::filesystem;
+  const double start = now();
+  int nodeRank = 0;
+  MPI_Comm_rank(nodeComm_, &nodeRank);
+  std::string path = options_.nodeLocalDir + "/mpisppy_dispatch_XXXXXX";
+  int error = 0;
+  if (nodeRank == 0 && mkdtemp(path.data()) == nullptr) error = errno;
+  MPI_Bcast(&error, 1, MPI_INT, 0, nodeComm_);
+  if (error != 0) {
+    throw std::runtime_error("dispatcher: cannot make a directory in " +
+                             options_.nodeLocalDir + ": " + std::strerror(error));
+  }
+  MPI_Bcast(path.data(), static_cast<int>(path.size()), MPI_CHAR, 0, nodeComm_);
+  localDir_ = path;
+  for (const std::string& name : names) {
+    for (const char* ending : kFileEndings) {
+      fs::copy_file(filesDir_ + "/" + name + ending, localDir_ + "/" + name + ending);
+    }
+    counters_["copy_bytes"] += static_cast<double>(fileBytes(localDir_ + "/" + name));
+  }
+  counters_["copy_seconds"] = now() - start;
+}
+
+std::uintmax_t Dispatcher::fileBytes(const std::string& prefix) const {
+  std::uintmax_t bytes = 0;
+  for (const char* ending : kFileEndings) {
+    std::error_code error;  // stand-in models have no files
+    const std::uintmax_t size = std::filesystem::file_size(prefix + ending, error);
+    if (!error) bytes += size;
+  }
+  return bytes;
 }
 
 // Tell every rank about every subproblem and every pod.
@@ -157,6 +223,11 @@ void Dispatcher::exchangeTable(const std::vector<std::string>& names,
     pods_.push_back(Pod{h, 0});
   }
   myPod_ = podOfHost[host];
+
+  int node = rank_;
+  MPI_Bcast(&node, 1, MPI_INT, 0, nodeComm_);
+  std::vector<int> nodeOf(size_);
+  MPI_Allgather(&node, 1, MPI_INT, nodeOf.data(), 1, MPI_INT, comm_);
 
   auto gatherCounts = [&](int mine, std::vector<int>& counts, std::vector<int>& starts) {
     counts.resize(size_);
@@ -178,6 +249,7 @@ void Dispatcher::exchangeTable(const std::vector<std::string>& names,
   }
   std::vector<int> counts, starts, charCounts, charStarts;
   const int total = gatherCounts(numHome_, counts, starts);
+  if (total == 0) throw std::invalid_argument("dispatcher: there are no subproblems");
   const int totalChars = gatherCounts(static_cast<int>(chars.size()), charCounts, charStarts);
   std::string allChars(totalChars, '\0');
   MPI_Allgatherv(chars.data(), static_cast<int>(chars.size()), MPI_CHAR, allChars.data(),
@@ -206,6 +278,7 @@ void Dispatcher::exchangeTable(const std::vector<std::string>& names,
       at += e.name.size() + 1;
       e.home = r;
       e.pod = podOfHost[hostOf[r]];
+      e.onNode = nodeOf[r] == node;
       e.nonants = allSizes[2 * static_cast<size_t>(s)];
       e.vars = allSizes[2 * static_cast<size_t>(s) + 1];
       e.probability = allProbabilities[s];
@@ -217,6 +290,10 @@ void Dispatcher::exchangeTable(const std::vector<std::string>& names,
       if (!seen.insert(e.name).second) {
         throw std::invalid_argument("dispatcher: subproblem '" + e.name +
                                     "' has more than one home");
+      }
+      if (!std::isfinite(e.probability) || e.probability < 0.0) {
+        throw std::invalid_argument("dispatcher: the probability of subproblem '" + e.name +
+                                    "' is " + std::to_string(e.probability));
       }
     }
   }
@@ -247,7 +324,8 @@ void Dispatcher::makeWindows() {
 }
 
 std::string Dispatcher::filePrefix(int subproblem) const {
-  return filesDir_ + "/" + table_[subproblem].name;
+  const Entry& e = table_[subproblem];
+  return (localDir_.empty() || !e.onNode ? filesDir_ : localDir_) + "/" + e.name;
 }
 
 void Dispatcher::setKillCheck(std::function<bool()> check, double seconds) {
@@ -265,6 +343,9 @@ PassResult Dispatcher::runPass(const PassKind& kind, long long writeId,
                                const std::vector<std::vector<double>>& lb,
                                const std::vector<std::vector<double>>& ub) {
   if (!ready_) throw std::logic_error("Dispatcher::runPass called before init");
+  if (broken_) {
+    throw std::logic_error("Dispatcher::runPass called after a pass that threw an exception");
+  }
   auto check = [&](const char* what, const std::vector<std::vector<double>>& v) {
     if (static_cast<int>(v.size()) != numHome_) {
       throw std::invalid_argument(std::string("dispatcher: ") + what + " has " +
@@ -285,7 +366,7 @@ PassResult Dispatcher::runPass(const PassKind& kind, long long writeId,
   check("ub", ub);
 
   abort_.store(false);
-  startPass(kind, W, lb, ub);
+  startPass(kind, writeId, W, lb, ub);
 
   PassState state;
   state.start = now();
@@ -299,7 +380,9 @@ PassResult Dispatcher::runPass(const PassKind& kind, long long writeId,
     runJobs(kind, writeId, state, result);
   } catch (...) {
     // For example, the kill check threw.  No worker may outlive this call with
-    // a job in its hands.
+    // a job in its hands.  Other ranks may still be in this pass, so there
+    // can be no next one.
+    broken_ = true;
     abort_.store(true);
     while (!state.running.empty()) {
       for (Job* job : state.running) job->slot->model->interrupt();
@@ -336,7 +419,8 @@ PassResult Dispatcher::runPass(const PassKind& kind, long long writeId,
                            std::to_string(std::llround(all[4])) + " solves of " +
                            std::to_string(numSubproblems()) + " subproblems");
   }
-  result.complete = !result.killed && result.failed == 0 && result.withoutValue == 0;
+  result.complete = !result.killed && result.failed == 0 && result.withoutValue == 0 &&
+                    std::isfinite(result.value);
 
   const double end = now();
   passSeconds_.push_back(end - state.start);
@@ -347,7 +431,8 @@ PassResult Dispatcher::runPass(const PassKind& kind, long long writeId,
 
 // Publish this rank's inputs, and let each pod's host order the pod's claims.
 // Nothing can be claimed until every rank has done both.
-void Dispatcher::startPass(const PassKind& kind, const std::vector<std::vector<double>>& W,
+void Dispatcher::startPass(const PassKind& kind, long long writeId,
+                           const std::vector<std::vector<double>>& W,
                            const std::vector<std::vector<double>>& lb,
                            const std::vector<std::vector<double>>& ub) {
   std::vector<double> inputs, means(numHome_);
@@ -402,7 +487,7 @@ void Dispatcher::startPass(const PassKind& kind, const std::vector<std::vector<d
             static_cast<int>(list.size()), MPI_INT64_T, claimWin_);
     MPI_Win_flush(rank_, claimWin_);
   }
-  MPI_Barrier(comm_);
+  requireSame({writeId, kind.usesW}, "the write id of a pass");  // and a barrier
 }
 
 // Once, when every home subproblem has been solved: keep loaded the ones whose
@@ -528,6 +613,9 @@ void Dispatcher::finishJob(Job& job, const PassKind& kind, long long writeId,
   if (job.slot->reserved < 0) freeStreaming_.push_back(job.slot);
   if (job.load) {
     counters_[stolen ? "stolen_load_seconds" : "load_seconds"] += job.loadSeconds;
+    if (stolen) {
+      counters_["stolen_bytes"] += static_cast<double>(fileBytes(filePrefix(job.subproblem)));
+    }
   }
   counters_["solve_seconds"] += job.solveSeconds;
 
@@ -540,7 +628,17 @@ void Dispatcher::finishJob(Job& job, const PassKind& kind, long long writeId,
   counters_[std::string("solves_") + source] += 1;
   result.solves.push_back(SolveRow{e.name, source, job.loadSeconds, job.solveSeconds});
 
+  // The time counts in any case, so that a subproblem that always fails is not
+  // forever taken for one never solved.
+  RecordHeader& header = job.header;
+  header.meanSeconds = header.solves == 0
+                           ? job.solveSeconds
+                           : kNewestSolveWeight * job.solveSeconds +
+                                 (1.0 - kNewestSolveWeight) * header.meanSeconds;
+  ++header.solves;
+
   if (outcome.status == SolveStatus::failed) {
+    putHeader(e, header);
     counters_["failed"] += 1;
     ++result.failed;
     result.failures.push_back(e.name + ": " + outcome.message);
@@ -552,7 +650,6 @@ void Dispatcher::finishJob(Job& job, const PassKind& kind, long long writeId,
             : hasIncumbent                          ? "stopped_with_incumbent"
                                                     : "stopped_without_incumbent"] += 1;
 
-  RecordHeader& header = job.header;
   const auto value = kind.contribution(outcome);
   if (value) {
     result.value += e.probability * *value;
@@ -561,11 +658,6 @@ void Dispatcher::finishJob(Job& job, const PassKind& kind, long long writeId,
   } else {
     ++result.withoutValue;
   }
-  header.meanSeconds = header.solves == 0
-                           ? job.solveSeconds
-                           : kNewestSolveWeight * job.solveSeconds +
-                                 (1.0 - kNewestSolveWeight) * header.meanSeconds;
-  ++header.solves;
   if (hasIncumbent && options_.incumbentsKept > 0) {
     if (static_cast<int>(outcome.incumbent.size()) != e.vars) {
       throw std::logic_error("dispatcher: the incumbent of '" + e.name + "' has " +
@@ -578,6 +670,11 @@ void Dispatcher::finishJob(Job& job, const PassKind& kind, long long writeId,
     header.next = (header.next + 1) % options_.incumbentsKept;
     header.kept = std::min<std::int64_t>(header.kept + 1, options_.incumbentsKept);
   }
+  putHeader(e, header);
+}
+
+// Also completes the puts of the record made before this one.
+void Dispatcher::putHeader(const Entry& e, const RecordHeader& header) {
   MPI_Put(&header, kHeaderDoubles, MPI_DOUBLE, e.home, e.recordAt, kHeaderDoubles,
           MPI_DOUBLE, recordWin_);
   MPI_Win_flush(e.home, recordWin_);
@@ -674,6 +771,9 @@ void Dispatcher::work() {
     } catch (const std::exception& error) {
       job->outcome = SolveOutcome{};
       job->outcome.message = error.what();
+    } catch (...) {
+      job->outcome = SolveOutcome{};
+      job->outcome.message = "unknown exception";
     }
     (solving ? job->solveSeconds : job->loadSeconds) = now() - start;
     {
@@ -754,6 +854,14 @@ void Dispatcher::finalize() {
     MPI_Win_unlock_all(*win);
     MPI_Win_free(win);
   }
+  if (!localDir_.empty()) {
+    int nodeRank = 0;
+    MPI_Comm_rank(nodeComm_, &nodeRank);
+    MPI_Barrier(nodeComm_);
+    std::error_code error;  // leaving the copies behind is no reason to fail
+    if (nodeRank == 0) std::filesystem::remove_all(localDir_, error);
+  }
+  MPI_Comm_free(&nodeComm_);
   MPI_Comm_free(&podComm_);
   MPI_Comm_free(&comm_);
   ready_ = false;

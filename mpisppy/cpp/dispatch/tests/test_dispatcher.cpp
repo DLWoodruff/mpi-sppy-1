@@ -13,6 +13,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -58,6 +59,7 @@ struct TestRun {
       total += homes[r];
     }
     fake.incumbentsKept = options.incumbentsKept;
+    fake.varied = true;
     dispatcher.init(MPI_COMM_WORLD, std::make_unique<StandInBackend>(fake), "unused", names,
                     options);
   }
@@ -69,10 +71,11 @@ struct TestRun {
     std::vector<std::vector<double>> W, lb, ub;
     for (size_t h = 0; h < names.size(); ++h) {
       const int s = first + static_cast<int>(h);
+      const int nonants = fake.nonantsOf(names[h]);
       W.emplace_back();
-      for (int i = 0; i < fake.nonants; ++i) W.back().push_back(w(s, p, i));
-      lb.emplace_back(fake.nonants, 0.25 * s);
-      ub.emplace_back(fake.nonants, 0.5 * p);
+      for (int i = 0; i < nonants; ++i) W.back().push_back(w(s, p, i));
+      lb.emplace_back(nonants, 0.25 * s);
+      ub.emplace_back(nonants, 0.5 * p);
     }
     return dispatcher.runPass(lagrangianPass, p, W, lb, ub);
   }
@@ -81,12 +84,15 @@ struct TestRun {
   double expected(int p) const {
     double value = 0.0;
     for (int s = 0; s < total; ++s) {
-      if (fake.incumbentsKept > 0) value += p;  // solves before this one
-      for (int i = 0; i < fake.nonants; ++i) {
-        value += w(s, p, i) + 0.25 * s + 2.0 * 0.5 * p;
+      const std::string name = "s" + std::to_string(s);
+      double bound = fake.boundOf(name);
+      if (fake.incumbentsKept > 0) bound += p;  // solves before this one
+      for (int i = 0; i < fake.nonantsOf(name); ++i) {
+        bound += w(s, p, i) + 0.25 * s + 2.0 * 0.5 * p;
       }
+      value += fake.probabilityOf(name) * bound;
     }
-    return value * fake.probability;
+    return value;
   }
   // How often each subproblem was solved in a pass, over all ranks.
   std::vector<int> timesSolved(const PassResult& r) const {
@@ -308,6 +314,7 @@ TEST(Failures, ASolveWithNoBoundIsNotAFailureButThePassHasNoValue) {
 // Ranks see the signal at different times; the solves would take 30 s.
 TEST(Kill, EndsThePassOnEveryRank) {
   StandInOptions fake;
+  fake.stopsOnlyByInterrupt = true;
   fake.solveSeconds = 30.0;
   Options options;
   options.simultaneousSolves = 2;
@@ -335,10 +342,13 @@ TEST(Kill, ThatThrowsLeavesNoSolveRunning) {
   if (worldSize() > 1) return;  // the other ranks would wait for this one
   StandInOptions fake;
   fake.solveSeconds = 30.0;
+  fake.stopsOnlyByInterrupt = true;
   TestRun run({3}, {}, fake);
   run.dispatcher.setKillCheck([]() -> bool { throw std::runtime_error("from the check"); },
                               0.01);
   EXPECT_THROW(run.pass(0), std::runtime_error);
+  run.dispatcher.setKillCheck(nullptr, 1.0);
+  EXPECT_THROW(run.pass(1), std::logic_error);  // the others might still be in pass 0
 }
 
 // ------------------------------------------------- statistics and mistakes
@@ -379,7 +389,8 @@ TEST(Mistakes, AreRefused) {
   EXPECT_THROW(d.runPass(lagrangianPass, 0, {}, {}, {}), std::logic_error);
 
   TestRun run(evenHomes(1), {}, {});
-  const std::vector<std::vector<double>> good{{0.0, 0.0}}, shortOne{{0.0}};
+  const std::vector<std::vector<double>> good{
+      std::vector<double>(run.fake.nonantsOf(run.names[0]), 0.0)}, shortOne{{0.0}};
   EXPECT_THROW(run.dispatcher.runPass(lagrangianPass, 0, {}, good, good), std::invalid_argument);
   EXPECT_THROW(run.dispatcher.runPass(lagrangianPass, 0, good, shortOne, good),
                std::invalid_argument);
@@ -391,6 +402,47 @@ TEST(Mistakes, ASubproblemWithTwoHomesIsRefused) {
   EXPECT_THROW(d.init(MPI_COMM_WORLD, std::make_unique<StandInBackend>(StandInOptions{}), "",
                       {"same"}, {}),
                std::invalid_argument);
+}
+
+// What one rank does differently from the others is an error on all of them.
+TEST(Mistakes, RanksThatDisagreeAreRefused) {
+  if (worldSize() == 1) return;
+  const bool me = worldRank() == 1;
+  for (const bool pods : {true, false}) {
+    Options options;
+    options.podSize = pods && me ? 2 : 0;
+    options.incumbentsKept = !pods && me ? 3 : 1;
+    Dispatcher d;
+    EXPECT_THROW(d.init(MPI_COMM_WORLD, std::make_unique<StandInBackend>(StandInOptions{}), "",
+                        {"s" + std::to_string(worldRank())}, options),
+                 std::invalid_argument);
+  }
+  TestRun run(evenHomes(1), {}, {});
+  EXPECT_THROW(run.pass(me ? 1 : 0), std::invalid_argument);
+  EXPECT_TRUE(run.pass(0).complete);  // nothing had been claimed
+}
+
+TEST(Mistakes, ASecondInitIsRefused) {
+  auto init = [](Dispatcher& d, const std::vector<std::string>& names, StandInOptions fake) {
+    d.init(MPI_COMM_WORLD, std::make_unique<StandInBackend>(std::move(fake)), "", names, {});
+  };
+  const std::vector<std::string> mine{"s" + std::to_string(worldRank())};
+  Dispatcher good;
+  init(good, mine, {});
+  EXPECT_THROW(init(good, mine, {}), std::logic_error);
+  good.finalize();
+  EXPECT_THROW(init(good, mine, {}), std::logic_error);
+
+  Dispatcher bad;
+  EXPECT_THROW(init(bad, {}, {}), std::invalid_argument);  // no subproblems at all
+  EXPECT_THROW(init(bad, mine, {}), std::logic_error);
+
+  for (const double p : {std::numeric_limits<double>::quiet_NaN(), -0.5}) {
+    StandInOptions fake;
+    fake.probability = p;
+    Dispatcher d;
+    EXPECT_THROW(init(d, mine, fake), std::invalid_argument);
+  }
 }
 
 int main(int argc, char** argv) {

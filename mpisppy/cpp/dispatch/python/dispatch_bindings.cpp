@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dispatch/dispatcher.hpp"
+#include "dispatch/solver_slot.hpp"
 #include "dispatch/stand_in.hpp"
 #include "utils/mpi4py_comm.hpp"
 
@@ -72,14 +73,28 @@ public:
     reader.take("models_in_memory", options.modelsInMemory);
     reader.take("pod_size", options.podSize);
     reader.take("incumbents_kept", options.incumbentsKept);
+    reader.take("node_local_dir", options.nodeLocalDir);
+    std::map<std::string, std::string> solverOptions;
+    reader.take("solver_options", solverOptions);
     const py::object standIn = reader.takeObject("stand_in");
     reader.finish();
+    std::unique_ptr<dispatch::Backend> backend;
     if (standIn.is_none()) {
-      throw std::invalid_argument("the dispatcher has only the stand_in models so far");
+      solverOptions_->set(std::move(solverOptions));
+      backend = std::make_unique<dispatch::SolverBackend>(solverOptions_);
+    } else {
+      backend = standInBackend(standIn.cast<py::dict>(), options.incumbentsKept);
     }
+    MPI_Comm c = py_comm_to_mpi(comm);
+    py::gil_scoped_release release;
+    dispatcher_.init(c, std::move(backend), filesDir, homeNames, options);
+  }
+
+  static std::unique_ptr<dispatch::Backend> standInBackend(const py::dict& optionsDict,
+                                                           int incumbentsKept) {
     dispatch::StandInOptions fake;
-    fake.incumbentsKept = options.incumbentsKept;
-    DictReader fakeReader(standIn.cast<py::dict>(), "stand_in");
+    fake.incumbentsKept = incumbentsKept;
+    DictReader fakeReader(optionsDict, "stand_in");
     fakeReader.take("nonants", fake.nonants);
     fakeReader.take("vars", fake.vars);
     fakeReader.take("probability", fake.probability);
@@ -89,10 +104,11 @@ public:
     fakeReader.take("fails", fake.fails);
     fakeReader.take("stops_with_no_bound", fake.stopsWithNoBound);
     fakeReader.finish();
-    MPI_Comm c = py_comm_to_mpi(comm);
-    py::gil_scoped_release release;
-    dispatcher_.init(c, std::make_unique<dispatch::StandInBackend>(std::move(fake)), filesDir,
-                     homeNames, options);
+    return std::make_unique<dispatch::StandInBackend>(std::move(fake));
+  }
+
+  void setSolverOptions(std::map<std::string, std::string> options) {
+    solverOptions_->set(std::move(options));
   }
 
   py::dict runPass(const std::string& kind, long long writeId,
@@ -167,6 +183,8 @@ public:
   }
 
 private:
+  std::shared_ptr<dispatch::SolverOptions> solverOptions_ =
+      std::make_shared<dispatch::SolverOptions>();
   dispatch::Dispatcher dispatcher_;
 };
 
@@ -174,12 +192,17 @@ private:
 
 PYBIND11_MODULE(mpisppy_dispatch, m) {
   m.doc() = "Dispatches the subproblems of a cylinder to its ranks and their threads";
+  m.attr("solver_name") = dispatch::solverName;
   py::class_<PyDispatcher>(m, "Dispatcher")
       .def(py::init<>())
       .def("init", &PyDispatcher::init, py::arg("comm"), py::arg("files_dir"),
            py::arg("home_names"), py::arg("options"),
            "Collective over comm, an mpi4py communicator.  home_names are the "
            "subproblems this rank is home to.")
+      .def("set_solver_options", &PyDispatcher::setSolverOptions, py::arg("options"),
+           "Solver options, by the solver's own names, for the solves from now on.  "
+           "Give every rank the same ones; one set before and left out now keeps its "
+           "value.")
       .def("run_pass", &PyDispatcher::runPass, py::arg("kind"), py::arg("write_id"),
            py::arg("W"), py::arg("lb"), py::arg("ub"),
            "Solve every subproblem once, on whichever rank is free.  W, lb and ub "

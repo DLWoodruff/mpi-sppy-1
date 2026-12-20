@@ -267,6 +267,18 @@ public:
   virtual void exportModel(const std::string fname) = 0;  // have an mps file name suffix
   virtual bool setStartAtCurrent() = 0;  // sets the starting soln using current soln, if possible
 
+  // For the next solve of a MIP, start from these solutions (a value for every
+  // column, best or newest first), as far as the solver can: HiGHS takes only
+  // the first.  They replace starts given before, except that CPLEX keeps its
+  // own earlier solutions too.  A start the solver cannot use is no error, and
+  // a continuous model takes none.  Not for the Grad and NL children.
+  virtual void setStarts(const std::vector<std::vector<double>>& starts) = 0;
+  // Set a solver option by the solver's own name for it.  Throws if the solver
+  // does not know the name or refuses the value.  Returns false, having done
+  // nothing, for an option this class cannot pass on (CPLEX: any but the
+  // relative MIP gap, the time limit and the threads).
+  virtual bool setOptionByName(const std::string& name, const std::string& value) = 0;
+
   // A utility to let the caller create vectors to match nonants (W, e.g.)
   std::vector<double> createZerosToMatchNonants() const {
     return std::vector<double>(totalNonantCount, 0.0);

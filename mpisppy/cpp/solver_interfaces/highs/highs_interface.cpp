@@ -471,3 +471,24 @@ void HiGHSInterface::clearModel() {
   startPending_ = false;
   numVars = 0;
 }
+
+void HiGHSInterface::setStarts(const std::vector<std::vector<double>>& starts) {
+  if (starts.empty() || !hasIntegerCols()) return;
+  if (static_cast<int>(starts[0].size()) != numVars) {
+    throw std::invalid_argument("HiGHS setStarts: wrong number of values");
+  }
+  solution_ = starts[0];
+  startPending_ = true;
+}
+
+bool HiGHSInterface::setOptionByName(const std::string& name, const std::string& value) {
+  if (name == "threads") {
+    requestThreads(std::stoi(value));  // one pool for all the objects
+    return true;
+  }
+  if (highs_->setOptionValue(name, value) != HighsStatus::kOk) {
+    throw std::invalid_argument("HiGHS option " + name + "=" + value +
+                                ": no such option, or not a value it takes");
+  }
+  return true;
+}

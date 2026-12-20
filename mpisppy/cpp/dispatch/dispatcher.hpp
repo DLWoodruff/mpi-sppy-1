@@ -22,7 +22,9 @@ Solves every subproblem of a cylinder once per pass, on whichever rank is free.
   enough).  Worker threads load and solve models and never call MPI.
 
 init(), runPass(), finalStatistics() and finalize() are collective over the
-communicator given to init().
+communicator given to init().  After runPass throws on a rank, no more passes can
+be run; if it throws on only some of the ranks the others may wait forever, so
+the caller must end the job.
 */
 
 #include <mpi.h>
@@ -54,6 +56,11 @@ struct Options {
   int modelsInMemory = 0;
   int podSize = 0;             // ranks in a pod; 0: the ranks on one compute node
   int incumbentsKept = 1;      // per subproblem, in its record
+  // A directory that each compute node has to itself.  If given, each rank
+  // copies its home subproblems' files to a new directory in it at startup, and
+  // the ranks of the node load them from there; finalize() removes the copies.
+  // Other subproblems are loaded from filesDir.
+  std::string nodeLocalDir;
 };
 
 // One solve done by this rank.
@@ -88,11 +95,12 @@ public:
   Dispatcher& operator=(const Dispatcher&) = delete;
 
   // homeNames: the subproblems this rank is home to; may be empty.  A
-  // subproblem's files are filesDir/name.mps and so on.
+  // subproblem's files are filesDir/name.mps and so on.  Once for each object,
+  // even if it throws.
   void init(MPI_Comm comm, std::unique_ptr<Backend> backend, const std::string& filesDir,
             const std::vector<std::string>& homeNames, const Options& options);
 
-  // One vector per home subproblem, in the order of homeNames.  W is not read
+  // writeId must be the same on every rank.  One vector per home subproblem, in the order of homeNames.  W is not read
   // for a kind that does not use it.
   PassResult runPass(const PassKind& kind, long long writeId,
                      const std::vector<std::vector<double>>& W,
@@ -116,6 +124,7 @@ private:
     std::string name;
     int home = 0;
     int pod = 0;
+    bool onNode = false;    // its home is on this rank's compute node
     int nonants = 0;
     int vars = 0;
     double probability = 0.0;
@@ -155,8 +164,11 @@ private:
 
   void exchangeTable(const std::vector<std::string>& names,
                      const std::vector<ModelInfo>& infos);
+  void copyFiles(const std::vector<std::string>& names);
   void makeWindows();
-  void startPass(const PassKind& kind, const std::vector<std::vector<double>>& W,
+  void requireSame(const std::vector<long long>& values, const std::string& what);
+  void startPass(const PassKind& kind, long long writeId,
+                 const std::vector<std::vector<double>>& W,
                  const std::vector<std::vector<double>>& lb,
                  const std::vector<std::vector<double>>& ub);
   void chooseHeld(const std::vector<double>& meanSeconds);
@@ -166,9 +178,11 @@ private:
   void finishJob(Job& job, const PassKind& kind, long long writeId, PassState& state,
                  PassResult& result);
   void runJobs(const PassKind& kind, long long writeId, PassState& state, PassResult& result);
+  void putHeader(const Entry& e, const RecordHeader& header);
   bool killed();
   void progress();
   std::string filePrefix(int subproblem) const;
+  std::uintmax_t fileBytes(const std::string& prefix) const;
 
   void startWorkers();
   void stopWorkers();
@@ -178,11 +192,12 @@ private:
 
   Options options_;
   std::unique_ptr<Backend> backend_;
-  std::string filesDir_;
-  bool ready_ = false;
+  std::string filesDir_, localDir_;   // localDir_: this node's copies, if any
+  bool used_ = false, ready_ = false, broken_ = false;
 
   MPI_Comm comm_ = MPI_COMM_NULL;     // a duplicate of the caller's
   MPI_Comm podComm_ = MPI_COMM_NULL;
+  MPI_Comm nodeComm_ = MPI_COMM_NULL;  // the ranks on this compute node
   int rank_ = 0, size_ = 1, podRank_ = 0, podSize_ = 1, myPod_ = 0;
   std::vector<Entry> table_;          // by home rank, then by home order
   std::vector<Pod> pods_;
