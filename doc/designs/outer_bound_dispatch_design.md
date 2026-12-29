@@ -1112,8 +1112,10 @@ For an xhat evaluation an infeasible subproblem is an answer, not a
 failure, and a pass could stop at the first one; that is for the xhat pass
 kind to decide.
 
-Maximization: the skeleton's objective sense is passed to `init`. The sum
-of best bounds is then an upper bound, and nothing else changes.
+Maximization is refused in phase 1. The JSON files do not give the objective
+sense, so the Python looks for it in the MPS file when it builds the
+skeleton, and the C++ checks the sense its solver read. Either one stops the
+run with a message.
 
 The solver-layer changes of section 3.6, all in
 `solver_interfaces/`, each covered by the existing FW-APH tests. Items 2
@@ -1152,9 +1154,22 @@ from that pull request.
   M, pod size, `I`, node-local directory, files directory, kill-check
   period, the per-pass and per-solve CSV files of section 3.8.
   `dispatch_lagrangian_args()` holds `--lagrangian-dispatch`, the flag that
-  turns the spoke on. The existing `--lagrangian-*` mipgap and solver
-  options apply unchanged. A later xhat spoke adds its own flag and shares
-  the `dispatch_` options. (Decided 2026-12-17; FW-APH uses `aphfw_`.)
+  turns the spoke on. The spoke takes `--lagrangian-solver-name`,
+  `--lagrangian-solver-options` and `--lagrangian-iterk-mipgap`. It has no
+  solve at iteration 0, so options for iteration 0 do not apply, and
+  `--lagrangian-starting-mipgap`, `--lagrangian-mipgaps-json` and
+  `--lagrangian-try-jensens-first` are refused unless `--lagrangian` is also
+  on. A later xhat spoke adds its own flag and shares the `dispatch_`
+  options. (Decided 2026-12-17; FW-APH uses `aphfw_`.)
+- Solver options go to the solver under its own names, and a name it does not
+  know is an error. CPLEX is the exception: Concert has no lookup by name, so
+  the CPLEX build takes only the relative MIP gap, the time limit and the
+  number of threads, and ignores other options with a warning.
+- Bundles and `--cvar` take two steps when the input is
+  `--mps-files-directory`: write the files with `--scenarios-per-bundle` or
+  `--cvar`, then run from them without that option (for bundles, with
+  `--turn-off-names-check`). The spoke solves the files as they are, so it
+  refuses both options in the run itself.
 - The moving-average weight is a named constant in the C++, documented, not an
   option (section 3.2 left it to the implementation).
 - `cfg_vanilla.dispatch_lagrangian_spoke(...)` builds the spoke dict.
@@ -1190,11 +1205,12 @@ from that pull request.
   (`LagrangianOuterBound`'s solve of one pass) and the C++ Lagrangian (one
   `run_pass`), on farmer with integers and on a small sslp, at two W:
   - W = 0: both Lagrangians give the wait-and-see bound;
-  - a fixed nonzero W, read from a file in the format `--init-W-fname`
-    reads.
+  - a fixed nonzero W, computed by the test driver from a formula in the
+    scenario and nonant numbers and projected to have mean zero at every
+    tree node, so the test needs no W file.
 
   At each W the two Lagrangian bounds agree to within the MIP gap, and
-  both are at most the EF optimum (at least, for a maximization). A test
+  both are at most the EF optimum. A test
   driver sets W on both and runs one pass of each, not a live run with a
   hub, since in a live run each spoke bounds whichever hub W is current
   when its pass starts, and the two could bound different W. Cases: M ≥

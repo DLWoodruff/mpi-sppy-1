@@ -78,6 +78,8 @@ FW-APH `ctest` cases pass unchanged.
 
 ## Pull request 3: the dispatcher and the Lagrangian spoke
 
+On fork branch `cpp-dispatch`, not yet opened (2026-12-29).
+
 One pull request (decided 2026-12-17), so the dispatcher arrives with its
 first user. It is reviewed in two commits: the dispatcher with a stand-in
 solve, then the Lagrangian spoke.
@@ -129,7 +131,7 @@ test drives the same through the bindings.
 - Documentation: a short page in `doc/src` on the spoke and its options.
 
 Tests: the three-way bound check of section 10.8 (EF, Python Lagrangian,
-C++ Lagrangian at W = 0 and at a fixed W from a file; farmer with integers
+C++ Lagrangian at W = 0 and at a fixed W from a formula; farmer with integers
 and a small sslp; M ≥ homes, M < homes, pod size 1, bundles), with the MPS
 files written by the existing write-and-stop mode
 (`--write-scenario-lp-mps-files-dir`). An end-to-end run with
@@ -188,12 +190,5 @@ per-solve rows. Results go into section 9 of the design.
 
 ## Questions for DLW
 
-1. The pip distribution's name. It is `aphfw-cpp` (`name =` in
-   `mpisppy/cpp/pyproject.toml`), but after pull request 3 the same install
-   holds both `aphfw_cpp` and `mpisppy_dispatch`. Rename it in pull request
-   3 (proposed `mpisppy-cpp`), or keep it? A rename changes only that line,
-   what `pip list` shows, and the docs; no import or build command changes.
-   FW-APH has two users, and each would run `pip uninstall aphfw-cpp` before
-   installing under the new name; `doc/src/aphfw.rst` would say so. The
-   proposed name is not liked (2026-12-17); needed before pull request 3.
-   (The module name was settled 2026-12-18: `mpisppy_dispatch`.)
+None at present. The pip distribution keeps the name `aphfw-cpp` (decided
+2026-12-19), and the module is `mpisppy_dispatch` (decided 2026-12-18).
